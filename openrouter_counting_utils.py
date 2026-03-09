@@ -1,0 +1,873 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import os
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+import pandas as pd
+from openai import OpenAI
+from PIL import Image
+from tqdm import tqdm
+
+SYNCED_DATASET_ROOT = Path(
+    ""
+    "evaluation_dataset/UC3/"
+    "labelme-test/dataset_coco"
+)
+SYNCED_DATASET_JSON_HINT = SYNCED_DATASET_ROOT / "annotations.json"
+DEFAULT_CLASSES_MODE = "present_only"
+VALID_CLASSES_MODES = ("present_only", "all")
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    family: str
+    openrouter_model: str
+    resize_long_edge: Optional[int] = 1024
+    temperature: float = 0.1
+
+
+@dataclass
+class CocoDataset:
+    coco_json_path: Path
+    dataset_root: Path
+    coco: Dict[str, Any]
+    cat_id_to_name: Dict[int, str]
+    images_by_id: Dict[int, Dict[str, Any]]
+    images_by_name: Dict[str, Dict[str, Any]]
+    ann_by_image_id: Dict[int, List[Dict[str, Any]]]
+    all_classes: List[str]
+
+    @classmethod
+    def from_path(cls, coco_json_path: Union[Path, str]) -> "CocoDataset":
+        resolved_path = Path(coco_json_path).expanduser().resolve()
+        with resolved_path.open("r", encoding="utf-8") as handle:
+            coco = json.load(handle)
+
+        cat_id_to_name = {
+            int(category["id"]): str(category["name"])
+            for category in coco.get("categories", [])
+        }
+        all_classes = [cat_id_to_name[key] for key in sorted(cat_id_to_name)]
+
+        images_by_id = {
+            int(image["id"]): image
+            for image in coco.get("images", [])
+        }
+        images_by_name = {
+            str(image["file_name"]): image
+            for image in coco.get("images", [])
+            if image.get("file_name")
+        }
+
+        ann_by_image_id: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+        for annotation in coco.get("annotations", []):
+            ann_by_image_id[int(annotation["image_id"])].append(annotation)
+
+        return cls(
+            coco_json_path=resolved_path,
+            dataset_root=resolved_path.parent,
+            coco=coco,
+            cat_id_to_name=cat_id_to_name,
+            images_by_id=images_by_id,
+            images_by_name=images_by_name,
+            ann_by_image_id=dict(ann_by_image_id),
+            all_classes=all_classes,
+        )
+
+    @property
+    def num_images(self) -> int:
+        return len(self.coco.get("images", []))
+
+    @property
+    def num_annotations(self) -> int:
+        return len(self.coco.get("annotations", []))
+
+    def get_image_record(
+        self,
+        image_id: Optional[int] = None,
+        file_name: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if file_name is not None:
+            try:
+                return self.images_by_name[file_name]
+            except KeyError as exc:
+                raise KeyError(f"Unknown image file name: {file_name}") from exc
+
+        if image_id is not None:
+            try:
+                return self.images_by_id[image_id]
+            except KeyError as exc:
+                raise KeyError(f"Unknown image id: {image_id}") from exc
+
+        if not self.coco.get("images"):
+            raise ValueError("The dataset does not contain any images.")
+
+        return self.coco["images"][0]
+
+    def iter_images(self, max_images: Optional[int] = None) -> List[Dict[str, Any]]:
+        images = list(self.coco.get("images", []))
+        if max_images is not None:
+            return images[:max_images]
+        return images
+
+    def resolve_image_path(self, image_record: Mapping[str, Any]) -> Path:
+        candidates: List[Path] = []
+        raw_path = image_record.get("path")
+        file_name = image_record.get("file_name")
+
+        if raw_path:
+            path_candidate = Path(str(raw_path)).expanduser()
+            if path_candidate.is_absolute():
+                candidates.append(path_candidate)
+            else:
+                candidates.append((self.dataset_root / path_candidate).resolve())
+
+        if file_name:
+            candidates.append((self.dataset_root / str(file_name)).resolve())
+
+        if raw_path:
+            candidates.append((self.dataset_root / Path(str(raw_path)).name).resolve())
+
+        if file_name:
+            candidates.append((self.dataset_root / "images" / str(file_name)).resolve())
+
+        seen = set()
+        for candidate in candidates:
+            if candidate in seen:
+                continue
+            seen.add(candidate)
+            if candidate.exists():
+                return candidate
+
+        tried = "\n".join(str(candidate) for candidate in candidates)
+        raise FileNotFoundError(f"Could not resolve image path. Tried:\n{tried}")
+
+    def load_pil_image(self, image_record: Mapping[str, Any]) -> Tuple[Image.Image, Path]:
+        image_path = self.resolve_image_path(image_record)
+        return Image.open(image_path).convert("RGB"), image_path
+
+    def classes_present_in_image(self, image_id: int) -> List[str]:
+        present_cat_ids = sorted(
+            {int(annotation["category_id"]) for annotation in self.ann_by_image_id.get(image_id, [])}
+        )
+        return [self.cat_id_to_name[cat_id] for cat_id in present_cat_ids if cat_id in self.cat_id_to_name]
+
+    def gt_counts_for_image(self, image_id: int) -> Dict[str, int]:
+        counts: Counter[str] = Counter()
+        for annotation in self.ann_by_image_id.get(image_id, []):
+            category_name = self.cat_id_to_name.get(
+                int(annotation["category_id"]),
+                f"unknown_{annotation['category_id']}",
+            )
+            counts[category_name] += 1
+        return dict(counts)
+
+    def select_classes_for_image(self, image_id: int, classes_mode: str) -> Tuple[List[str], List[str]]:
+        normalized_mode = normalize_classes_mode(classes_mode)
+        if normalized_mode == "all":
+            return list(self.all_classes), list(self.all_classes)
+
+        prompt_classes = self.classes_present_in_image(image_id)
+        if not prompt_classes:
+            prompt_classes = list(self.all_classes)
+        return prompt_classes, prompt_classes
+
+
+def normalize_classes_mode(classes_mode: str) -> str:
+    normalized = classes_mode.strip().lower()
+    if normalized in {"all", "all_classes", "full"}:
+        return "all"
+    if normalized in {"present_only", "present", "gt_only"}:
+        return "present_only"
+    raise ValueError(
+        f"Unsupported classes mode '{classes_mode}'. Choose from: {', '.join(VALID_CLASSES_MODES)}."
+    )
+
+
+def load_env_file(env_path: Optional[Union[Path, str]] = None) -> Optional[Path]:
+    candidates: List[Path] = []
+    if env_path is not None:
+        candidates.append(Path(env_path).expanduser())
+    candidates.append(Path.cwd() / ".env")
+    candidates.append(Path(__file__).resolve().parent / ".env")
+
+    seen = set()
+    for candidate in candidates:
+        resolved_candidate = candidate.resolve() if candidate.exists() else candidate
+        if resolved_candidate in seen:
+            continue
+        seen.add(resolved_candidate)
+        if not candidate.exists():
+            continue
+        with candidate.open("r", encoding="utf-8") as handle:
+            for raw_line in handle:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):]
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
+                    value = value[1:-1]
+                os.environ.setdefault(key, value)
+        return candidate.resolve()
+    return None
+
+
+def require_openrouter_api_key() -> str:
+    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if api_key:
+        return api_key
+    raise RuntimeError(
+        "OPENROUTER_API_KEY is not set. Add it to your shell environment or a .env file."
+    )
+
+
+def create_openrouter_client() -> OpenAI:
+    return OpenAI(
+        api_key=require_openrouter_api_key(),
+        base_url="https://openrouter.ai/api/v1",
+        default_headers={
+            "HTTP-Referer": os.environ.get("OPENROUTER_APP_URL", "http://localhost"),
+            "X-Title": os.environ.get("OPENROUTER_APP_NAME", "object-count-eval"),
+        },
+    )
+
+
+def infer_model_config(model_name: str) -> ModelConfig:
+    normalized = model_name.strip().lower()
+    aliases = {
+        "gemini": "google/gemini-2.5-pro",
+        "gpt": "openai/gpt-4o",
+        "qwen": "qwen/qwen2.5-vl-72b-instruct",
+        "qwen2.5": "qwen/qwen2.5-vl-72b-instruct",
+        "qwen3": "qwen/qwen3-vl-plus",
+    }
+    resolved_name = aliases.get(normalized, model_name)
+    lowered_name = resolved_name.lower()
+
+    if "gemini" in lowered_name:
+        return ModelConfig(
+            family="gemini",
+            openrouter_model=resolved_name,
+        )
+
+    if "qwen2.5" in lowered_name or "qwen-2.5" in lowered_name:
+        return ModelConfig(
+            family="qwen25",
+            openrouter_model=resolved_name,
+        )
+
+    if "qwen3" in lowered_name or "qwen-3" in lowered_name:
+        return ModelConfig(
+            family="qwen3",
+            openrouter_model=resolved_name,
+        )
+
+    return ModelConfig(
+        family="generic_json",
+        openrouter_model=resolved_name,
+    )
+
+
+def build_detection_response_format(classes: Sequence[str]) -> Dict[str, Any]:
+    class_list = list(classes)
+    detection_item_schema = {
+        "type": "object",
+        "properties": {
+            "label": {
+                "type": "string",
+                "enum": class_list,
+                "description": "Exact class name from the allowed class list.",
+            },
+            "confidence": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0,
+            },
+            "box_2d": {
+                "type": "object",
+                "properties": {
+                    "xmin": {"type": "number", "minimum": 0, "maximum": 1000},
+                    "ymin": {"type": "number", "minimum": 0, "maximum": 1000},
+                    "xmax": {"type": "number", "minimum": 0, "maximum": 1000},
+                    "ymax": {"type": "number", "minimum": 0, "maximum": 1000},
+                },
+                "required": ["xmin", "ymin", "xmax", "ymax"],
+                "additionalProperties": False,
+            },
+            "mask": {
+                "type": "string",
+                "description": "Optional base64 encoded mask.",
+            },
+        },
+        "required": ["label", "confidence", "box_2d"],
+        "additionalProperties": False,
+    }
+
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "object_detections",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "detections": {
+                        "type": "array",
+                        "items": detection_item_schema,
+                    }
+                },
+                "required": ["detections"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def build_detection_prompt(classes: Sequence[str]) -> str:
+    class_list = ", ".join(classes)
+    return (
+        "Carefully examine this image and detect all visible objects, including small, "
+        "distant, or partially visible ones.\n\n"
+        "Requirements:\n"
+        "- Use only the valid object classes listed below.\n"
+        "- Bounding boxes must be as tight as possible.\n"
+        "- Bounding boxes must be normalized to 0-1000.\n"
+        "- If no objects are visible, return an empty detections list.\n\n"
+        f"Valid object classes: {class_list}\n"
+    )
+
+
+def resize_preserving_aspect(pil_image: Image.Image, long_edge: Optional[int]) -> Image.Image:
+    if long_edge is None:
+        return pil_image
+
+    width, height = pil_image.size
+    scale = float(long_edge) / float(max(width, height))
+    if scale >= 1.0:
+        return pil_image
+
+    new_width = int(round(width * scale))
+    new_height = int(round(height * scale))
+    return pil_image.resize((new_width, new_height), Image.Resampling.LANCZOS)
+
+
+def pil_to_data_url(pil_image: Image.Image, image_format: str = "PNG") -> str:
+    buffer = io.BytesIO()
+    pil_image.save(buffer, format=image_format)
+    base64_payload = base64.b64encode(buffer.getvalue()).decode("utf-8")
+    mime_type = "image/png" if image_format.upper() == "PNG" else "image/jpeg"
+    return f"data:{mime_type};base64,{base64_payload}"
+
+
+def extract_json_text(response_text: str) -> str:
+    stripped = response_text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if len(lines) >= 3 and lines[-1].strip() == "```":
+            return "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
+def parse_structured_detection_response(response_text: str) -> Dict[str, Any]:
+    data = json.loads(extract_json_text(response_text))
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Expected a JSON object response, got {type(data).__name__}."
+        )
+    detections = data.get("detections")
+    if not isinstance(detections, list):
+        raise ValueError("Structured output is missing a 'detections' list.")
+    return data
+
+
+def run_openrouter_inference_on_image(
+    pil_image: Image.Image,
+    classes: Sequence[str],
+    model_name: str,
+    client: Optional[OpenAI] = None,
+) -> Dict[str, Any]:
+    model_config = infer_model_config(model_name)
+    resized_image = resize_preserving_aspect(pil_image, model_config.resize_long_edge)
+    prompt = build_detection_prompt(classes)
+    response_format = build_detection_response_format(classes)
+    image_data_url = pil_to_data_url(resized_image)
+    openrouter_client = client or create_openrouter_client()
+
+    response = openrouter_client.chat.completions.create(
+        model=model_config.openrouter_model,
+        temperature=model_config.temperature,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+        ],
+        response_format=response_format,
+    )
+
+    content = response.choices[0].message.content
+    if isinstance(content, list):
+        joined_parts: List[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                joined_parts.append(str(part.get("text", "")))
+            else:
+                joined_parts.append(str(part))
+        content = "".join(joined_parts)
+
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("The OpenRouter response did not contain a JSON text payload.")
+
+    response_json = parse_structured_detection_response(content)
+    return {
+        "response_text": content,
+        "response_json": response_json,
+        "detections": response_json["detections"],
+        "model_config": model_config,
+        "input_image_size_wh": resized_image.size,
+    }
+
+
+def pred_counts_from_detection_json(
+    detections: Iterable[Mapping[str, Any]],
+    conf_threshold: Optional[float] = None,
+) -> Dict[str, int]:
+    pred_counts: Counter[str] = Counter()
+    for detection in detections:
+        label = detection.get("label")
+        confidence = float(detection.get("confidence", 1.0))
+        if label is None:
+            continue
+        if conf_threshold is not None and confidence < conf_threshold:
+            continue
+        pred_counts[str(label)] += 1
+    return dict(pred_counts)
+
+
+def evaluate_counts(
+    gt_counts: Mapping[str, int],
+    pred_counts: Mapping[str, int],
+    classes: Optional[Sequence[str]] = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    eval_classes = list(classes) if classes is not None else sorted(set(gt_counts) | set(pred_counts))
+
+    rows = []
+    abs_errors = []
+    for class_name in eval_classes:
+        gt_value = int(gt_counts.get(class_name, 0))
+        pred_value = int(pred_counts.get(class_name, 0))
+        abs_error = abs(gt_value - pred_value)
+        abs_errors.append(abs_error)
+        rows.append(
+            {
+                "class": class_name,
+                "gt": gt_value,
+                "pred": pred_value,
+                "abs_error": abs_error,
+            }
+        )
+
+    dataframe = pd.DataFrame(rows, columns=["class", "gt", "pred", "abs_error"])
+    if not dataframe.empty:
+        dataframe = dataframe.sort_values(["abs_error", "class"], ascending=[False, True])
+
+    total_gt = int(sum(gt_counts.values()))
+    total_pred = int(sum(pred_counts.values()))
+    summary = {
+        "num_classes_eval": len(eval_classes),
+        "total_gt_objects": total_gt,
+        "total_pred_objects": total_pred,
+        "total_abs_error": int(sum(abs_errors)),
+        "mae_per_class": float(sum(abs_errors) / max(1, len(eval_classes))),
+        "exact_match_all_classes": all(
+            int(gt_counts.get(class_name, 0)) == int(pred_counts.get(class_name, 0))
+            for class_name in eval_classes
+        ),
+    }
+    return dataframe, summary
+
+
+def make_run_dir(output_root: Union[Path, str], run_name: Optional[str] = None) -> Path:
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ")
+    folder_name = timestamp if not run_name else f"{timestamp}_{safe_stem(run_name)}"
+    run_dir = Path(output_root).expanduser().resolve() / folder_name
+    run_dir.mkdir(parents=True, exist_ok=False)
+    return run_dir
+
+
+def write_json(path: Union[Path, str], payload: Any) -> None:
+    target = Path(path)
+    with target.open("w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False, indent=2)
+
+
+def append_jsonl(path: Union[Path, str], payload: Any) -> None:
+    target = Path(path)
+    with target.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def safe_stem(value: str) -> str:
+    return "".join(
+        character if character.isalnum() or character in ("-", "_", ".") else "_"
+        for character in value
+    )
+
+
+def detections_from_structured_output(
+    detections: Iterable[Mapping[str, Any]],
+    resolution_wh: Tuple[int, int],
+    classes: Optional[Sequence[str]] = None,
+    conf_threshold: Optional[float] = None,
+) -> sv.Detections:
+    import numpy as np
+    import supervision as sv
+
+    width, height = resolution_wh
+    boxes = []
+    labels = []
+    confidences = []
+
+    for detection in detections:
+        label = detection.get("label")
+        confidence = float(detection.get("confidence", 1.0))
+        box = detection.get("box_2d")
+
+        if label is None or not isinstance(box, Mapping):
+            continue
+        if conf_threshold is not None and confidence < conf_threshold:
+            continue
+
+        x1 = float(box["xmin"]) / 1000.0 * width
+        y1 = float(box["ymin"]) / 1000.0 * height
+        x2 = float(box["xmax"]) / 1000.0 * width
+        y2 = float(box["ymax"]) / 1000.0 * height
+
+        boxes.append([x1, y1, x2, y2])
+        labels.append(str(label))
+        confidences.append(confidence)
+
+    if not boxes:
+        empty_detections = sv.Detections.empty()
+        empty_detections.data = {"class_name": np.empty(0, dtype=object)}
+        return empty_detections
+
+    xyxy = np.array(boxes, dtype=np.float32)
+    if classes:
+        class_to_id = {class_name: index for index, class_name in enumerate(classes)}
+        class_ids = np.array([class_to_id.get(label, -1) for label in labels], dtype=int)
+    else:
+        unique_labels = {class_name: index for index, class_name in enumerate(sorted(set(labels)))}
+        class_ids = np.array([unique_labels[label] for label in labels], dtype=int)
+
+    return sv.Detections(
+        xyxy=xyxy,
+        confidence=np.array(confidences, dtype=np.float32),
+        class_id=class_ids,
+        data={"class_name": np.array(labels, dtype=object)},
+    )
+
+
+def render_and_save_viz(
+    pil_image: Image.Image,
+    detections_json: Iterable[Mapping[str, Any]],
+    out_path: Union[Path, str],
+    classes: Optional[Sequence[str]] = None,
+    conf_threshold: Optional[float] = None,
+    draw_labels: bool = False,
+) -> str:
+    import numpy as np
+    import supervision as sv
+
+    target_path = Path(out_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    detections = detections_from_structured_output(
+        detections=detections_json,
+        resolution_wh=pil_image.size,
+        classes=classes,
+        conf_threshold=conf_threshold,
+    )
+
+    line_thickness = sv.calculate_optimal_line_thickness(resolution_wh=pil_image.size)
+    text_scale = sv.calculate_optimal_text_scale(resolution_wh=pil_image.size)
+    box_annotator = sv.BoxAnnotator(thickness=line_thickness)
+    label_annotator = sv.LabelAnnotator(
+        smart_position=True,
+        text_color=sv.Color.BLACK,
+        text_scale=text_scale,
+        text_position=sv.Position.CENTER,
+    )
+
+    scene = np.asarray(pil_image).copy()
+    scene = box_annotator.annotate(scene=scene, detections=detections)
+
+    if draw_labels and len(detections) > 0:
+        labels = [
+            f"{class_name} {confidence:.2f}"
+            for class_name, confidence in zip(
+                detections.data["class_name"].tolist(),
+                detections.confidence.tolist(),
+            )
+        ]
+        scene = label_annotator.annotate(scene=scene, detections=detections, labels=labels)
+
+    Image.fromarray(scene).save(target_path)
+    return str(target_path)
+
+
+def eval_one_image(
+    dataset: CocoDataset,
+    model_name: str,
+    output_root: Union[Path, str],
+    image_name: Optional[str] = None,
+    image_id: Optional[int] = None,
+    classes_mode: str = DEFAULT_CLASSES_MODE,
+    run_name: Optional[str] = None,
+    save: bool = True,
+    conf_threshold: Optional[float] = None,
+    client: Optional[OpenAI] = None,
+) -> Dict[str, Any]:
+    image_record = dataset.get_image_record(image_id=image_id, file_name=image_name)
+    resolved_image_id = int(image_record["id"])
+    pil_image, image_path = dataset.load_pil_image(image_record)
+    classes_for_prompt, classes_for_eval = dataset.select_classes_for_image(
+        resolved_image_id,
+        classes_mode,
+    )
+
+    gt_counts = dataset.gt_counts_for_image(resolved_image_id)
+    inference = run_openrouter_inference_on_image(
+        pil_image=pil_image,
+        classes=classes_for_prompt,
+        model_name=model_name,
+        client=client,
+    )
+    pred_counts = pred_counts_from_detection_json(
+        inference["detections"],
+        conf_threshold=conf_threshold,
+    )
+    dataframe, summary = evaluate_counts(gt_counts, pred_counts, classes=classes_for_eval)
+
+    result: Dict[str, Any] = {
+        "image": image_record,
+        "img_path": str(image_path),
+        "gt": gt_counts,
+        "pred": pred_counts,
+        "summary": summary,
+        "response_text": inference["response_text"],
+        "response_json": inference["response_json"],
+        "model_name": model_name,
+        "input_wh": inference["input_image_size_wh"],
+        "classes_mode": normalize_classes_mode(classes_mode),
+        "classes_for_prompt": classes_for_prompt,
+        "df": dataframe,
+    }
+
+    if not save:
+        return result
+
+    run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
+    write_json(
+        run_dir / "run.json",
+        {
+            "run_dir": str(run_dir),
+            "mode": "single_image",
+            "coco_json": str(dataset.coco_json_path),
+            "classes_mode": normalize_classes_mode(classes_mode),
+            "image_id": resolved_image_id,
+            "file_name": image_record.get("file_name"),
+            "model_name": model_name,
+            "conf_threshold": conf_threshold,
+        },
+    )
+    dataframe.to_csv(run_dir / "single_image_table.csv", index=False)
+    append_jsonl(
+        run_dir / "per_image_details.jsonl",
+        {
+            key: value
+            for key, value in result.items()
+            if key != "df"
+        },
+    )
+
+    viz_name = f"{resolved_image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
+    viz_path = run_dir / "visualizations" / viz_name
+    try:
+        result["viz_path"] = render_and_save_viz(
+            pil_image=pil_image,
+            detections_json=inference["detections"],
+            out_path=viz_path,
+            classes=classes_for_prompt,
+            conf_threshold=conf_threshold,
+        )
+    except Exception as exc:
+        result["viz_error"] = repr(exc)
+
+    result["run_dir"] = str(run_dir)
+    return result
+
+
+def eval_all_images(
+    dataset: CocoDataset,
+    model_name: str,
+    output_root: Union[Path, str],
+    classes_mode: str = DEFAULT_CLASSES_MODE,
+    run_name: Optional[str] = None,
+    max_images: Optional[int] = None,
+    save: bool = True,
+    conf_threshold: Optional[float] = None,
+    client: Optional[OpenAI] = None,
+) -> Dict[str, Any]:
+    summaries = []
+    per_class_abs_error: Counter[str] = Counter()
+    run_dir: Optional[Path] = None
+    details_path: Optional[Path] = None
+
+    if save:
+        run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
+        details_path = run_dir / "per_image_details.jsonl"
+        write_json(
+            run_dir / "run.json",
+            {
+                "run_dir": str(run_dir),
+                "mode": "dataset",
+                "coco_json": str(dataset.coco_json_path),
+                "classes_mode": normalize_classes_mode(classes_mode),
+                "max_images": max_images,
+                "model_name": model_name,
+                "num_images_in_coco": dataset.num_images,
+                "conf_threshold": conf_threshold,
+            },
+        )
+
+    for image_record in tqdm(dataset.iter_images(max_images=max_images), desc="Evaluating images"):
+        image_id = int(image_record["id"])
+        classes_for_prompt, classes_for_eval = dataset.select_classes_for_image(image_id, classes_mode)
+
+        try:
+            pil_image, image_path = dataset.load_pil_image(image_record)
+        except FileNotFoundError as exc:
+            row = {
+                "image_id": image_id,
+                "file_name": image_record.get("file_name"),
+                "status": "missing_file",
+                "error": str(exc),
+            }
+            summaries.append(row)
+            if details_path is not None:
+                append_jsonl(details_path, {**row, "img_path": None})
+            continue
+
+        gt_counts = dataset.gt_counts_for_image(image_id)
+
+        try:
+            inference = run_openrouter_inference_on_image(
+                pil_image=pil_image,
+                classes=classes_for_prompt,
+                model_name=model_name,
+                client=client,
+            )
+            pred_counts = pred_counts_from_detection_json(
+                inference["detections"],
+                conf_threshold=conf_threshold,
+            )
+            dataframe, summary = evaluate_counts(gt_counts, pred_counts, classes=classes_for_eval)
+
+            for _, row in dataframe.iterrows():
+                per_class_abs_error[str(row["class"])] += int(row["abs_error"])
+
+            viz_path_str = None
+            viz_error = None
+            if run_dir is not None:
+                viz_name = f"{image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
+                viz_path = run_dir / "visualizations" / viz_name
+                try:
+                    viz_path_str = render_and_save_viz(
+                        pil_image=pil_image,
+                        detections_json=inference["detections"],
+                        out_path=viz_path,
+                        classes=classes_for_prompt,
+                        conf_threshold=conf_threshold,
+                    )
+                except Exception as exc:
+                    viz_error = repr(exc)
+
+            summary_row = {
+                "image_id": image_id,
+                "file_name": image_record.get("file_name"),
+                "status": "ok",
+                **summary,
+            }
+            summaries.append(summary_row)
+
+            if details_path is not None:
+                append_jsonl(
+                    details_path,
+                    {
+                        "image_id": image_id,
+                        "file_name": image_record.get("file_name"),
+                        "img_path": str(image_path),
+                        "status": "ok",
+                        "classes_for_prompt": list(classes_for_prompt),
+                        "gt": gt_counts,
+                        "pred": pred_counts,
+                        "summary": summary,
+                        "response_text": inference["response_text"],
+                        "response_json": inference["response_json"],
+                        "model_name": model_name,
+                        "input_wh": inference["input_image_size_wh"],
+                        "viz_path": viz_path_str,
+                        "viz_error": viz_error,
+                    },
+                )
+        except Exception as exc:
+            error_row = {
+                "image_id": image_id,
+                "file_name": image_record.get("file_name"),
+                "status": "error",
+                "error": repr(exc),
+            }
+            summaries.append(error_row)
+            if details_path is not None:
+                append_jsonl(details_path, {**error_row, "img_path": str(image_path)})
+
+    summary_df = pd.DataFrame(summaries)
+    per_class_df = pd.DataFrame(
+        [
+            {"class": class_name, "total_abs_error": total_abs_error}
+            for class_name, total_abs_error in per_class_abs_error.items()
+        ],
+        columns=["class", "total_abs_error"],
+    )
+    if not per_class_df.empty:
+        per_class_df = per_class_df.sort_values("total_abs_error", ascending=False)
+
+    if run_dir is not None:
+        summary_df.to_csv(run_dir / "summary.csv", index=False)
+        per_class_df.to_csv(run_dir / "per_class_abs_error.csv", index=False)
+
+    return {
+        "summary_df": summary_df,
+        "per_class_df": per_class_df,
+        "run_dir": str(run_dir) if run_dir is not None else None,
+        "classes_mode": normalize_classes_mode(classes_mode),
+        "model_name": model_name,
+        "max_images": max_images,
+    }
