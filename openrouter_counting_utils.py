@@ -306,11 +306,7 @@ def build_detection_response_format(classes: Sequence[str]) -> Dict[str, Any]:
                 },
                 "required": ["xmin", "ymin", "xmax", "ymax"],
                 "additionalProperties": False,
-            },
-            "mask": {
-                "type": "string",
-                "description": "Optional base64 encoded mask.",
-            },
+            }
         },
         "required": ["label", "confidence", "box_2d"],
         "additionalProperties": False,
@@ -339,7 +335,7 @@ def build_detection_response_format(classes: Sequence[str]) -> Dict[str, Any]:
 def build_detection_prompt(classes: Sequence[str]) -> str:
     class_list = ", ".join(classes)
     return (
-        "Carefully examine this image and detect all visible objects, including small, "
+        "Carefully examine this image and detect all visible object instances, including small, "
         "distant, or partially visible ones.\n\n"
         "Requirements:\n"
         "- Use only the valid object classes listed below.\n"
