@@ -13,12 +13,13 @@ SYNCED_DATASET_JSON_HINT = Path(
     "labelme-test/dataset_coco/annotations.json"
 )
 VALID_CLASSES_MODES = ("present_only", "all")
+VALID_PROVIDERS = ("openrouter", "sam3")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Evaluate OpenRouter-hosted VLMs on a COCO-like dataset for object counting."
+            "Evaluate OpenRouter or local SAM3 detections on a COCO-like dataset for object counting."
         ),
         epilog=(
             "Example synced dataset JSON: "
@@ -35,6 +36,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     shared = argparse.ArgumentParser(add_help=False)
     shared.add_argument(
+        "--provider",
+        choices=VALID_PROVIDERS,
+        default="openrouter",
+        help="Inference backend to use.",
+    )
+    shared.add_argument(
         "--coco-json",
         type=Path,
         required=True,
@@ -42,8 +49,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     shared.add_argument(
         "--model",
-        required=True,
-        help="OpenRouter model id or supported alias, for example 'gemini' or 'qwen2.5'.",
+        default=None,
+        help="OpenRouter model id or an optional run label for local SAM3 mode.",
+    )
+    shared.add_argument(
+        "--sam3-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional local SAM3 checkpoint path used when --provider sam3.",
     )
     shared.add_argument(
         "--output-root",
@@ -96,6 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def print_single_result(result: dict) -> None:
     print(f"Finished single-image evaluation for: {result['image'].get('file_name')}")
+    print(f"Provider: {result['provider']}")
     print(f"Model: {result['model_name']}")
     print(f"Image path: {result['img_path']}")
     print("Summary:")
@@ -118,6 +132,7 @@ def print_dataset_result(result: dict) -> None:
     summary_df = result["summary_df"]
     per_class_df = result["per_class_df"]
 
+    print(f"Finished dataset evaluation with provider: {result['provider']}")
     print(f"Finished dataset evaluation with model: {result['model_name']}")
     if result.get("run_dir"):
         print(f"Run directory: {result['run_dir']}")
@@ -142,10 +157,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         from openrouter_counting_utils import (
             CocoDataset,
-            create_openrouter_client,
             eval_all_images,
             eval_one_image,
+            initialize_provider_resources,
             load_env_file,
+            normalize_provider,
         )
     except ModuleNotFoundError as exc:
         print(
@@ -159,8 +175,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Loaded environment variables from {loaded_env}")
 
     try:
+        provider = normalize_provider(args.provider)
+        model_name = args.model
+        if provider == "openrouter" and not model_name:
+            parser.error("--model is required when --provider openrouter.")
+        if provider == "sam3" and not model_name:
+            model_name = "sam3-local"
+
         dataset = CocoDataset.from_path(args.coco_json)
-        client = create_openrouter_client()
+        resources = initialize_provider_resources(
+            provider=provider,
+            conf_threshold=args.conf_threshold,
+            sam3_checkpoint=args.sam3_checkpoint,
+        )
     except Exception as exc:
         print(f"Setup failed: {exc}", file=sys.stderr)
         return 1
@@ -176,25 +203,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             result = eval_one_image(
                 dataset=dataset,
                 image_name=args.image_name,
-                model_name=args.model,
+                model_name=model_name,
                 output_root=args.output_root,
                 run_name=args.run_name,
                 classes_mode=args.classes_mode,
                 conf_threshold=args.conf_threshold,
-                client=client,
+                provider=provider,
+                client=resources["client"],
+                sam3_runtime=resources["sam3_runtime"],
             )
             print_single_result(result)
             return 0
 
         result = eval_all_images(
             dataset=dataset,
-            model_name=args.model,
+            model_name=model_name,
             output_root=args.output_root,
             run_name=args.run_name,
             classes_mode=args.classes_mode,
             max_images=args.max_images,
             conf_threshold=args.conf_threshold,
-            client=client,
+            provider=provider,
+            client=resources["client"],
+            sam3_runtime=resources["sam3_runtime"],
         )
         print_dataset_result(result)
         return 0

@@ -15,6 +15,8 @@ from openai import OpenAI
 from PIL import Image
 from tqdm import tqdm
 
+from sam3_inference import Sam3Runtime, load_sam3_runtime, run_sam3_multiclass_inference
+
 SYNCED_DATASET_ROOT = Path(
     ""
     "evaluation_dataset/UC3/"
@@ -23,6 +25,7 @@ SYNCED_DATASET_ROOT = Path(
 SYNCED_DATASET_JSON_HINT = SYNCED_DATASET_ROOT / "annotations.json"
 DEFAULT_CLASSES_MODE = "present_only"
 VALID_CLASSES_MODES = ("present_only", "all")
+VALID_PROVIDERS = ("openrouter", "sam3")
 
 
 @dataclass(frozen=True)
@@ -191,6 +194,22 @@ def normalize_classes_mode(classes_mode: str) -> str:
     )
 
 
+def normalize_provider(provider: str) -> str:
+    normalized = provider.strip().lower()
+    aliases = {
+        "or": "openrouter",
+        "open-router": "openrouter",
+        "local": "sam3",
+        "sam": "sam3",
+    }
+    resolved = aliases.get(normalized, normalized)
+    if resolved in VALID_PROVIDERS:
+        return resolved
+    raise ValueError(
+        f"Unsupported provider '{provider}'. Choose from: {', '.join(VALID_PROVIDERS)}."
+    )
+
+
 def load_env_file(env_path: Optional[Union[Path, str]] = None) -> Optional[Path]:
     candidates: List[Path] = []
     if env_path is not None:
@@ -243,6 +262,30 @@ def create_openrouter_client() -> OpenAI:
             "X-Title": os.environ.get("OPENROUTER_APP_NAME", "object-count-eval"),
         },
     )
+
+
+def initialize_provider_resources(
+    provider: str,
+    conf_threshold: Optional[float] = None,
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    normalized_provider = normalize_provider(provider)
+    resources: Dict[str, Any] = {
+        "provider": normalized_provider,
+        "client": None,
+        "sam3_runtime": None,
+    }
+    if normalized_provider == "openrouter":
+        resources["client"] = create_openrouter_client()
+        return resources
+
+    resources["sam3_runtime"] = load_sam3_runtime(
+        checkpoint_path=str(Path(sam3_checkpoint).expanduser().resolve())
+        if sam3_checkpoint is not None
+        else None,
+        threshold=conf_threshold if conf_threshold is not None else 0.5,
+    )
+    return resources
 
 
 def infer_model_config(model_name: str) -> ModelConfig:
@@ -438,6 +481,58 @@ def run_openrouter_inference_on_image(
         "model_config": model_config,
         "input_image_size_wh": resized_image.size,
     }
+
+
+def run_sam3_inference_on_image(
+    image_path: Union[Path, str],
+    classes: Sequence[str],
+    sam3_runtime: Sam3Runtime,
+    conf_threshold: Optional[float] = None,
+) -> Dict[str, Any]:
+    inference = run_sam3_multiclass_inference(
+        image_path=image_path,
+        class_names=classes,
+        runtime=sam3_runtime,
+        threshold=conf_threshold if conf_threshold is not None else sam3_runtime.threshold,
+    )
+    response_json = {"detections": inference["detections"]}
+    return {
+        "response_text": json.dumps(response_json, ensure_ascii=False),
+        "response_json": response_json,
+        "detections": inference["detections"],
+        "input_image_size_wh": inference["input_image_size_wh"],
+        "sam3_serialized_response": inference["serialized_response"],
+    }
+
+
+def run_inference_on_image(
+    provider: str,
+    pil_image: Image.Image,
+    image_path: Union[Path, str],
+    classes: Sequence[str],
+    model_name: str,
+    client: Optional[OpenAI] = None,
+    sam3_runtime: Optional[Sam3Runtime] = None,
+    conf_threshold: Optional[float] = None,
+) -> Dict[str, Any]:
+    normalized_provider = normalize_provider(provider)
+    if normalized_provider == "openrouter":
+        return run_openrouter_inference_on_image(
+            pil_image=pil_image,
+            classes=classes,
+            model_name=model_name,
+            client=client,
+        )
+
+    if sam3_runtime is None:
+        raise RuntimeError("SAM3 inference requested without an initialized SAM3 runtime.")
+
+    return run_sam3_inference_on_image(
+        image_path=image_path,
+        classes=classes,
+        sam3_runtime=sam3_runtime,
+        conf_threshold=conf_threshold,
+    )
 
 
 def pred_counts_from_detection_json(
@@ -638,7 +733,9 @@ def eval_one_image(
     run_name: Optional[str] = None,
     save: bool = True,
     conf_threshold: Optional[float] = None,
+    provider: str = "openrouter",
     client: Optional[OpenAI] = None,
+    sam3_runtime: Optional[Sam3Runtime] = None,
 ) -> Dict[str, Any]:
     image_record = dataset.get_image_record(image_id=image_id, file_name=image_name)
     resolved_image_id = int(image_record["id"])
@@ -649,11 +746,16 @@ def eval_one_image(
     )
 
     gt_counts = dataset.gt_counts_for_image(resolved_image_id)
-    inference = run_openrouter_inference_on_image(
+    normalized_provider = normalize_provider(provider)
+    inference = run_inference_on_image(
+        provider=normalized_provider,
         pil_image=pil_image,
+        image_path=image_path,
         classes=classes_for_prompt,
         model_name=model_name,
         client=client,
+        sam3_runtime=sam3_runtime,
+        conf_threshold=conf_threshold,
     )
     pred_counts = pred_counts_from_detection_json(
         inference["detections"],
@@ -670,6 +772,7 @@ def eval_one_image(
         "response_text": inference["response_text"],
         "response_json": inference["response_json"],
         "model_name": model_name,
+        "provider": normalized_provider,
         "input_wh": inference["input_image_size_wh"],
         "classes_mode": normalize_classes_mode(classes_mode),
         "classes_for_prompt": classes_for_prompt,
@@ -690,6 +793,7 @@ def eval_one_image(
             "image_id": resolved_image_id,
             "file_name": image_record.get("file_name"),
             "model_name": model_name,
+            "provider": normalized_provider,
             "conf_threshold": conf_threshold,
         },
     )
@@ -729,12 +833,15 @@ def eval_all_images(
     max_images: Optional[int] = None,
     save: bool = True,
     conf_threshold: Optional[float] = None,
+    provider: str = "openrouter",
     client: Optional[OpenAI] = None,
+    sam3_runtime: Optional[Sam3Runtime] = None,
 ) -> Dict[str, Any]:
     summaries = []
     per_class_abs_error: Counter[str] = Counter()
     run_dir: Optional[Path] = None
     details_path: Optional[Path] = None
+    normalized_provider = normalize_provider(provider)
 
     if save:
         run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
@@ -748,6 +855,7 @@ def eval_all_images(
                 "classes_mode": normalize_classes_mode(classes_mode),
                 "max_images": max_images,
                 "model_name": model_name,
+                "provider": normalized_provider,
                 "num_images_in_coco": dataset.num_images,
                 "conf_threshold": conf_threshold,
             },
@@ -774,11 +882,15 @@ def eval_all_images(
         gt_counts = dataset.gt_counts_for_image(image_id)
 
         try:
-            inference = run_openrouter_inference_on_image(
+            inference = run_inference_on_image(
+                provider=normalized_provider,
                 pil_image=pil_image,
+                image_path=image_path,
                 classes=classes_for_prompt,
                 model_name=model_name,
                 client=client,
+                sam3_runtime=sam3_runtime,
+                conf_threshold=conf_threshold,
             )
             pred_counts = pred_counts_from_detection_json(
                 inference["detections"],
@@ -828,6 +940,7 @@ def eval_all_images(
                         "response_text": inference["response_text"],
                         "response_json": inference["response_json"],
                         "model_name": model_name,
+                        "provider": normalized_provider,
                         "input_wh": inference["input_image_size_wh"],
                         "viz_path": viz_path_str,
                         "viz_error": viz_error,
@@ -864,6 +977,7 @@ def eval_all_images(
         "per_class_df": per_class_df,
         "run_dir": str(run_dir) if run_dir is not None else None,
         "classes_mode": normalize_classes_mode(classes_mode),
+        "provider": normalized_provider,
         "model_name": model_name,
         "max_images": max_images,
     }
