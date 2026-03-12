@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import pandas as pd
+import wandb
 from openai import OpenAI
 from PIL import Image
 from tqdm import tqdm
@@ -26,6 +27,8 @@ SYNCED_DATASET_JSON_HINT = SYNCED_DATASET_ROOT / "annotations.json"
 DEFAULT_CLASSES_MODE = "present_only"
 VALID_CLASSES_MODES = ("present_only", "all")
 VALID_PROVIDERS = ("openrouter", "sam3")
+DEFAULT_WANDB_PROJECT = "openrouter-counting-eval"
+WANDB_REQUIRED_ENV_VARS = ("WANDB_API_KEY",)
 
 
 @dataclass(frozen=True)
@@ -183,6 +186,12 @@ class CocoDataset:
         return prompt_classes, prompt_classes
 
 
+@dataclass(frozen=True)
+class EnvLoadResult:
+    path: Path
+    loaded_keys: frozenset[str]
+
+
 def normalize_classes_mode(classes_mode: str) -> str:
     normalized = classes_mode.strip().lower()
     if normalized in {"all", "all_classes", "full"}:
@@ -210,12 +219,15 @@ def normalize_provider(provider: str) -> str:
     )
 
 
-def load_env_file(env_path: Optional[Union[Path, str]] = None) -> Optional[Path]:
+def load_env_file(env_path: Optional[Union[Path, str]] = None) -> Optional[EnvLoadResult]:
     candidates: List[Path] = []
     if env_path is not None:
         candidates.append(Path(env_path).expanduser())
-    candidates.append(Path.cwd() / ".env")
-    candidates.append(Path(__file__).resolve().parent / ".env")
+        if not candidates[0].exists():
+            raise FileNotFoundError(f"Environment file does not exist: {candidates[0]}")
+    else:
+        candidates.append(Path.cwd() / ".env")
+        candidates.append(Path(__file__).resolve().parent / ".env")
 
     seen = set()
     for candidate in candidates:
@@ -225,6 +237,7 @@ def load_env_file(env_path: Optional[Union[Path, str]] = None) -> Optional[Path]
         seen.add(resolved_candidate)
         if not candidate.exists():
             continue
+        loaded_keys = set()
         with candidate.open("r", encoding="utf-8") as handle:
             for raw_line in handle:
                 line = raw_line.strip()
@@ -239,18 +252,54 @@ def load_env_file(env_path: Optional[Union[Path, str]] = None) -> Optional[Path]
                 value = value.strip()
                 if len(value) >= 2 and value[0] == value[-1] and value[0] in {'"', "'"}:
                     value = value[1:-1]
-                os.environ.setdefault(key, value)
-        return candidate.resolve()
+                os.environ[key] = value
+                loaded_keys.add(key)
+        return EnvLoadResult(
+            path=candidate.resolve(),
+            loaded_keys=frozenset(loaded_keys),
+        )
     return None
 
 
-def require_openrouter_api_key() -> str:
-    api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
+def require_env_var(var_name: str, env_load: Optional[EnvLoadResult] = None) -> str:
+    api_key = os.environ.get(var_name, "").strip()
     if api_key:
+        if env_load is not None and var_name not in env_load.loaded_keys:
+            raise RuntimeError(
+                f"{var_name} must be defined in the provided .env file: {env_load.path}"
+            )
         return api_key
     raise RuntimeError(
-        "OPENROUTER_API_KEY is not set. Add it to your shell environment or a .env file."
+        f"{var_name} is not set. Add it to the provided .env file."
     )
+
+
+def require_openrouter_api_key() -> str:
+    return require_env_var("OPENROUTER_API_KEY")
+
+
+def require_wandb_api_key() -> str:
+    return require_env_var("WANDB_API_KEY")
+
+
+def validate_required_env_vars(
+    provider: str,
+    env_load: Optional[EnvLoadResult],
+) -> Dict[str, str]:
+    if env_load is None:
+        raise RuntimeError("A valid .env file is required.")
+
+    validated = {
+        key: require_env_var(key, env_load=env_load)
+        for key in WANDB_REQUIRED_ENV_VARS
+    }
+    normalized_provider = normalize_provider(provider)
+    if normalized_provider == "openrouter":
+        validated["OPENROUTER_API_KEY"] = require_env_var(
+            "OPENROUTER_API_KEY",
+            env_load=env_load,
+        )
+    return validated
 
 
 def create_openrouter_client() -> OpenAI:
@@ -621,6 +670,192 @@ def safe_stem(value: str) -> str:
     )
 
 
+def build_wandb_config(
+    *,
+    command_mode: str,
+    dataset: CocoDataset,
+    model_name: str,
+    provider: str,
+    classes_mode: str,
+    conf_threshold: Optional[float],
+    output_root: Union[Path, str],
+    run_dir: Path,
+    max_images: Optional[int] = None,
+    image_name: Optional[str] = None,
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    config: Dict[str, Any] = {
+        "command_mode": command_mode,
+        "provider": normalize_provider(provider),
+        "model_name": model_name,
+        "coco_json": str(dataset.coco_json_path),
+        "dataset_root": str(dataset.dataset_root),
+        "classes_mode": normalize_classes_mode(classes_mode),
+        "conf_threshold": conf_threshold,
+        "output_root": str(Path(output_root).expanduser().resolve()),
+        "run_dir": str(run_dir),
+        "num_images_in_coco": dataset.num_images,
+        "num_annotations_in_coco": dataset.num_annotations,
+        "num_classes_in_coco": len(dataset.all_classes),
+    }
+    if max_images is not None:
+        config["max_images"] = max_images
+    if image_name is not None:
+        config["image_name"] = image_name
+    if sam3_checkpoint is not None:
+        config["sam3_checkpoint"] = str(Path(sam3_checkpoint).expanduser().resolve())
+    return config
+
+
+def create_wandb_run(
+    *,
+    command_mode: str,
+    dataset: CocoDataset,
+    model_name: str,
+    provider: str,
+    classes_mode: str,
+    conf_threshold: Optional[float],
+    output_root: Union[Path, str],
+    run_dir: Path,
+    max_images: Optional[int] = None,
+    image_name: Optional[str] = None,
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
+) -> Any:
+    require_wandb_api_key()
+    wandb.login(key=require_wandb_api_key(), relogin=True)
+    entity = os.environ.get("WANDB_ENTITY", "").strip() or None
+    group = os.environ.get("WANDB_RUN_GROUP", "").strip() or None
+    tags = [normalize_provider(provider), normalize_classes_mode(classes_mode), command_mode]
+    return wandb.init(
+        project=os.environ.get("WANDB_PROJECT", DEFAULT_WANDB_PROJECT).strip() or DEFAULT_WANDB_PROJECT,
+        entity=entity,
+        group=group,
+        job_type=command_mode,
+        name=run_dir.name,
+        tags=tags,
+        dir=str(run_dir),
+        config=build_wandb_config(
+            command_mode=command_mode,
+            dataset=dataset,
+            model_name=model_name,
+            provider=provider,
+            classes_mode=classes_mode,
+            conf_threshold=conf_threshold,
+            output_root=output_root,
+            run_dir=run_dir,
+            max_images=max_images,
+            image_name=image_name,
+            sam3_checkpoint=sam3_checkpoint,
+        ),
+    )
+
+
+def log_wandb_metrics(
+    wandb_run: Optional[Any],
+    metrics: Mapping[str, Any],
+    *,
+    prefix: Optional[str] = None,
+    step: Optional[int] = None,
+) -> None:
+    if wandb_run is None:
+        return
+    payload = {}
+    for key, value in metrics.items():
+        payload[f"{prefix}/{key}" if prefix else key] = value
+    if payload:
+        wandb_run.log(payload, step=step)
+
+
+def update_wandb_summary(
+    wandb_run: Optional[Any],
+    metrics: Mapping[str, Any],
+    *,
+    prefix: Optional[str] = None,
+) -> None:
+    if wandb_run is None:
+        return
+    for key, value in metrics.items():
+        wandb_run.summary[f"{prefix}/{key}" if prefix else key] = value
+
+
+def dataframe_to_wandb_table(dataframe: pd.DataFrame) -> wandb.Table:
+    normalized = dataframe.copy()
+    if not normalized.empty:
+        normalized = normalized.where(pd.notnull(normalized), None)
+    return wandb.Table(dataframe=normalized.reset_index(drop=True))
+
+
+def log_wandb_output_artifact(
+    wandb_run: Optional[Any],
+    *,
+    run_dir: Optional[Path],
+    artifact_name: str,
+    include_paths: Sequence[Path],
+) -> None:
+    if wandb_run is None or run_dir is None:
+        return
+    artifact = wandb.Artifact(name=artifact_name, type="evaluation_outputs")
+    has_files = False
+    for path in include_paths:
+        if path.exists():
+            artifact.add_file(str(path), name=path.relative_to(run_dir).as_posix())
+            has_files = True
+    if has_files:
+        wandb_run.log_artifact(artifact)
+
+
+def compute_dataset_aggregate_summary(summary_df: pd.DataFrame) -> Dict[str, Any]:
+    if summary_df.empty or "status" not in summary_df.columns:
+        return {
+            "images_total": 0,
+            "images_ok": 0,
+            "images_error": 0,
+            "images_missing_file": 0,
+            "exact_match_rate": 0.0,
+            "mean_total_abs_error_per_image": 0.0,
+            "median_total_abs_error_per_image": 0.0,
+            "mean_mae_per_class": 0.0,
+            "sum_total_abs_error": 0,
+            "sum_total_gt_objects": 0,
+            "sum_total_pred_objects": 0,
+        }
+
+    status_counts = summary_df["status"].fillna("unknown").value_counts().to_dict()
+    ok_df = summary_df.loc[summary_df["status"] == "ok"].copy()
+
+    def float_metric(column: str, reducer: str) -> float:
+        if column not in ok_df.columns or ok_df.empty:
+            return 0.0
+        series = pd.to_numeric(ok_df[column], errors="coerce").dropna()
+        if series.empty:
+            return 0.0
+        if reducer == "mean":
+            return float(series.mean())
+        if reducer == "median":
+            return float(series.median())
+        if reducer == "sum":
+            return float(series.sum())
+        raise ValueError(f"Unsupported reducer: {reducer}")
+
+    exact_match_rate = 0.0
+    if "exact_match_all_classes" in ok_df.columns and not ok_df.empty:
+        exact_match_rate = float(pd.to_numeric(ok_df["exact_match_all_classes"], errors="coerce").fillna(0).mean())
+
+    return {
+        "images_total": int(len(summary_df)),
+        "images_ok": int(status_counts.get("ok", 0)),
+        "images_error": int(status_counts.get("error", 0)),
+        "images_missing_file": int(status_counts.get("missing_file", 0)),
+        "exact_match_rate": exact_match_rate,
+        "mean_total_abs_error_per_image": float_metric("total_abs_error", "mean"),
+        "median_total_abs_error_per_image": float_metric("total_abs_error", "median"),
+        "mean_mae_per_class": float_metric("mae_per_class", "mean"),
+        "sum_total_abs_error": int(round(float_metric("total_abs_error", "sum"))),
+        "sum_total_gt_objects": int(round(float_metric("total_gt_objects", "sum"))),
+        "sum_total_pred_objects": int(round(float_metric("total_pred_objects", "sum"))),
+    }
+
+
 def detections_from_structured_output(
     detections: Iterable[Mapping[str, Any]],
     resolution_wh: Tuple[int, int],
@@ -736,6 +971,7 @@ def eval_one_image(
     provider: str = "openrouter",
     client: Optional[OpenAI] = None,
     sam3_runtime: Optional[Sam3Runtime] = None,
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
     image_record = dataset.get_image_record(image_id=image_id, file_name=image_name)
     resolved_image_id = int(image_record["id"])
@@ -744,45 +980,8 @@ def eval_one_image(
         resolved_image_id,
         classes_mode,
     )
-
-    gt_counts = dataset.gt_counts_for_image(resolved_image_id)
-    normalized_provider = normalize_provider(provider)
-    inference = run_inference_on_image(
-        provider=normalized_provider,
-        pil_image=pil_image,
-        image_path=image_path,
-        classes=classes_for_prompt,
-        model_name=model_name,
-        client=client,
-        sam3_runtime=sam3_runtime,
-        conf_threshold=conf_threshold,
-    )
-    pred_counts = pred_counts_from_detection_json(
-        inference["detections"],
-        conf_threshold=conf_threshold,
-    )
-    dataframe, summary = evaluate_counts(gt_counts, pred_counts, classes=classes_for_eval)
-
-    result: Dict[str, Any] = {
-        "image": image_record,
-        "img_path": str(image_path),
-        "gt": gt_counts,
-        "pred": pred_counts,
-        "summary": summary,
-        "response_text": inference["response_text"],
-        "response_json": inference["response_json"],
-        "model_name": model_name,
-        "provider": normalized_provider,
-        "input_wh": inference["input_image_size_wh"],
-        "classes_mode": normalize_classes_mode(classes_mode),
-        "classes_for_prompt": classes_for_prompt,
-        "df": dataframe,
-    }
-
-    if not save:
-        return result
-
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
+    normalized_provider = normalize_provider(provider)
     write_json(
         run_dir / "run.json",
         {
@@ -795,33 +994,117 @@ def eval_one_image(
             "model_name": model_name,
             "provider": normalized_provider,
             "conf_threshold": conf_threshold,
+            "sam3_checkpoint": str(Path(sam3_checkpoint).expanduser().resolve())
+            if sam3_checkpoint is not None
+            else None,
         },
     )
-    dataframe.to_csv(run_dir / "single_image_table.csv", index=False)
-    append_jsonl(
-        run_dir / "per_image_details.jsonl",
-        {
-            key: value
-            for key, value in result.items()
-            if key != "df"
-        },
+    wandb_run = create_wandb_run(
+        command_mode="eval-one",
+        dataset=dataset,
+        model_name=model_name,
+        provider=normalized_provider,
+        classes_mode=classes_mode,
+        conf_threshold=conf_threshold,
+        output_root=output_root,
+        run_dir=run_dir,
+        image_name=str(image_record.get("file_name")),
+        sam3_checkpoint=sam3_checkpoint,
     )
 
-    viz_name = f"{resolved_image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
-    viz_path = run_dir / "visualizations" / viz_name
     try:
-        result["viz_path"] = render_and_save_viz(
+        gt_counts = dataset.gt_counts_for_image(resolved_image_id)
+        inference = run_inference_on_image(
+            provider=normalized_provider,
             pil_image=pil_image,
-            detections_json=inference["detections"],
-            out_path=viz_path,
+            image_path=image_path,
             classes=classes_for_prompt,
+            model_name=model_name,
+            client=client,
+            sam3_runtime=sam3_runtime,
             conf_threshold=conf_threshold,
         )
-    except Exception as exc:
-        result["viz_error"] = repr(exc)
+        pred_counts = pred_counts_from_detection_json(
+            inference["detections"],
+            conf_threshold=conf_threshold,
+        )
+        dataframe, summary = evaluate_counts(gt_counts, pred_counts, classes=classes_for_eval)
 
-    result["run_dir"] = str(run_dir)
-    return result
+        result = {
+            "image": image_record,
+            "img_path": str(image_path),
+            "gt": gt_counts,
+            "pred": pred_counts,
+            "summary": summary,
+            "response_text": inference["response_text"],
+            "response_json": inference["response_json"],
+            "model_name": model_name,
+            "provider": normalized_provider,
+            "input_wh": inference["input_image_size_wh"],
+            "classes_mode": normalize_classes_mode(classes_mode),
+            "classes_for_prompt": classes_for_prompt,
+            "df": dataframe,
+            "run_dir": str(run_dir),
+        }
+
+        if not save:
+            update_wandb_summary(wandb_run, {"status": "ok"})
+            log_wandb_metrics(wandb_run, summary, prefix="single")
+            return result
+
+        dataframe.to_csv(run_dir / "single_image_table.csv", index=False)
+        append_jsonl(
+            run_dir / "per_image_details.jsonl",
+            {
+                key: value
+                for key, value in result.items()
+                if key != "df"
+            },
+        )
+
+        viz_name = f"{resolved_image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
+        viz_path = run_dir / "visualizations" / viz_name
+        try:
+            result["viz_path"] = render_and_save_viz(
+                pil_image=pil_image,
+                detections_json=inference["detections"],
+                out_path=viz_path,
+                classes=classes_for_prompt,
+                conf_threshold=conf_threshold,
+            )
+        except Exception as exc:
+            result["viz_error"] = repr(exc)
+
+        log_wandb_metrics(wandb_run, summary, prefix="single")
+        update_wandb_summary(wandb_run, {"status": "ok"})
+        update_wandb_summary(wandb_run, summary, prefix="single")
+        wandb_run.log({"tables/single_image_counts": dataframe_to_wandb_table(dataframe)})
+        if result.get("viz_path"):
+            wandb_run.log(
+                {
+                    "visualizations/single_image": wandb.Image(
+                        result["viz_path"],
+                        caption=str(image_record.get("file_name")),
+                    )
+                }
+            )
+        log_wandb_output_artifact(
+            wandb_run,
+            run_dir=run_dir,
+            artifact_name=f"{run_dir.name}-outputs",
+            include_paths=(
+                run_dir / "run.json",
+                run_dir / "single_image_table.csv",
+                run_dir / "per_image_details.jsonl",
+                Path(result["viz_path"]) if result.get("viz_path") else run_dir / "__missing__",
+            ),
+        )
+        return result
+    except Exception:
+        update_wandb_summary(wandb_run, {"status": "failed"})
+        raise
+    finally:
+        wandb_run.finish()
 
 
 def eval_all_images(
@@ -836,148 +1119,213 @@ def eval_all_images(
     provider: str = "openrouter",
     client: Optional[OpenAI] = None,
     sam3_runtime: Optional[Sam3Runtime] = None,
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
     summaries = []
     per_class_abs_error: Counter[str] = Counter()
-    run_dir: Optional[Path] = None
+    run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     details_path: Optional[Path] = None
     normalized_provider = normalize_provider(provider)
+    details_path = run_dir / "per_image_details.jsonl"
+    write_json(
+        run_dir / "run.json",
+        {
+            "run_dir": str(run_dir),
+            "mode": "dataset",
+            "coco_json": str(dataset.coco_json_path),
+            "classes_mode": normalize_classes_mode(classes_mode),
+            "max_images": max_images,
+            "model_name": model_name,
+            "provider": normalized_provider,
+            "num_images_in_coco": dataset.num_images,
+            "conf_threshold": conf_threshold,
+            "sam3_checkpoint": str(Path(sam3_checkpoint).expanduser().resolve())
+            if sam3_checkpoint is not None
+            else None,
+        },
+    )
+    wandb_run = create_wandb_run(
+        command_mode="eval-all",
+        dataset=dataset,
+        model_name=model_name,
+        provider=normalized_provider,
+        classes_mode=classes_mode,
+        conf_threshold=conf_threshold,
+        output_root=output_root,
+        run_dir=run_dir,
+        max_images=max_images,
+        sam3_checkpoint=sam3_checkpoint,
+    )
 
-    if save:
-        run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
-        details_path = run_dir / "per_image_details.jsonl"
-        write_json(
-            run_dir / "run.json",
-            {
-                "run_dir": str(run_dir),
-                "mode": "dataset",
-                "coco_json": str(dataset.coco_json_path),
-                "classes_mode": normalize_classes_mode(classes_mode),
-                "max_images": max_images,
-                "model_name": model_name,
-                "provider": normalized_provider,
-                "num_images_in_coco": dataset.num_images,
-                "conf_threshold": conf_threshold,
-            },
-        )
+    try:
+        for step_index, image_record in enumerate(
+            tqdm(dataset.iter_images(max_images=max_images), desc="Evaluating images"),
+            start=1,
+        ):
+            image_id = int(image_record["id"])
+            classes_for_prompt, classes_for_eval = dataset.select_classes_for_image(image_id, classes_mode)
 
-    for image_record in tqdm(dataset.iter_images(max_images=max_images), desc="Evaluating images"):
-        image_id = int(image_record["id"])
-        classes_for_prompt, classes_for_eval = dataset.select_classes_for_image(image_id, classes_mode)
+            try:
+                pil_image, image_path = dataset.load_pil_image(image_record)
+            except FileNotFoundError as exc:
+                row = {
+                    "image_id": image_id,
+                    "file_name": image_record.get("file_name"),
+                    "status": "missing_file",
+                    "error": str(exc),
+                }
+                summaries.append(row)
+                if save:
+                    append_jsonl(details_path, {**row, "img_path": None})
+                log_wandb_metrics(
+                    wandb_run,
+                    {"images_processed": step_index, "images_missing_file": 1},
+                    prefix="progress",
+                    step=step_index,
+                )
+                continue
 
-        try:
-            pil_image, image_path = dataset.load_pil_image(image_record)
-        except FileNotFoundError as exc:
-            row = {
-                "image_id": image_id,
-                "file_name": image_record.get("file_name"),
-                "status": "missing_file",
-                "error": str(exc),
-            }
-            summaries.append(row)
-            if details_path is not None:
-                append_jsonl(details_path, {**row, "img_path": None})
-            continue
+            gt_counts = dataset.gt_counts_for_image(image_id)
 
-        gt_counts = dataset.gt_counts_for_image(image_id)
+            try:
+                inference = run_inference_on_image(
+                    provider=normalized_provider,
+                    pil_image=pil_image,
+                    image_path=image_path,
+                    classes=classes_for_prompt,
+                    model_name=model_name,
+                    client=client,
+                    sam3_runtime=sam3_runtime,
+                    conf_threshold=conf_threshold,
+                )
+                pred_counts = pred_counts_from_detection_json(
+                    inference["detections"],
+                    conf_threshold=conf_threshold,
+                )
+                dataframe, summary = evaluate_counts(gt_counts, pred_counts, classes=classes_for_eval)
 
-        try:
-            inference = run_inference_on_image(
-                provider=normalized_provider,
-                pil_image=pil_image,
-                image_path=image_path,
-                classes=classes_for_prompt,
-                model_name=model_name,
-                client=client,
-                sam3_runtime=sam3_runtime,
-                conf_threshold=conf_threshold,
-            )
-            pred_counts = pred_counts_from_detection_json(
-                inference["detections"],
-                conf_threshold=conf_threshold,
-            )
-            dataframe, summary = evaluate_counts(gt_counts, pred_counts, classes=classes_for_eval)
+                for _, row in dataframe.iterrows():
+                    per_class_abs_error[str(row["class"])] += int(row["abs_error"])
 
-            for _, row in dataframe.iterrows():
-                per_class_abs_error[str(row["class"])] += int(row["abs_error"])
+                viz_path_str = None
+                viz_error = None
+                if save:
+                    viz_name = f"{image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
+                    viz_path = run_dir / "visualizations" / viz_name
+                    try:
+                        viz_path_str = render_and_save_viz(
+                            pil_image=pil_image,
+                            detections_json=inference["detections"],
+                            out_path=viz_path,
+                            classes=classes_for_prompt,
+                            conf_threshold=conf_threshold,
+                        )
+                    except Exception as exc:
+                        viz_error = repr(exc)
 
-            viz_path_str = None
-            viz_error = None
-            if run_dir is not None:
-                viz_name = f"{image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
-                viz_path = run_dir / "visualizations" / viz_name
-                try:
-                    viz_path_str = render_and_save_viz(
-                        pil_image=pil_image,
-                        detections_json=inference["detections"],
-                        out_path=viz_path,
-                        classes=classes_for_prompt,
-                        conf_threshold=conf_threshold,
+                summary_row = {
+                    "image_id": image_id,
+                    "file_name": image_record.get("file_name"),
+                    "status": "ok",
+                    **summary,
+                }
+                summaries.append(summary_row)
+
+                if save:
+                    append_jsonl(
+                        details_path,
+                        {
+                            "image_id": image_id,
+                            "file_name": image_record.get("file_name"),
+                            "img_path": str(image_path),
+                            "status": "ok",
+                            "classes_for_prompt": list(classes_for_prompt),
+                            "gt": gt_counts,
+                            "pred": pred_counts,
+                            "summary": summary,
+                            "response_text": inference["response_text"],
+                            "response_json": inference["response_json"],
+                            "model_name": model_name,
+                            "provider": normalized_provider,
+                            "input_wh": inference["input_image_size_wh"],
+                            "viz_path": viz_path_str,
+                            "viz_error": viz_error,
+                        },
                     )
-                except Exception as exc:
-                    viz_error = repr(exc)
-
-            summary_row = {
-                "image_id": image_id,
-                "file_name": image_record.get("file_name"),
-                "status": "ok",
-                **summary,
-            }
-            summaries.append(summary_row)
-
-            if details_path is not None:
-                append_jsonl(
-                    details_path,
+                log_wandb_metrics(
+                    wandb_run,
                     {
                         "image_id": image_id,
-                        "file_name": image_record.get("file_name"),
-                        "img_path": str(image_path),
-                        "status": "ok",
-                        "classes_for_prompt": list(classes_for_prompt),
-                        "gt": gt_counts,
-                        "pred": pred_counts,
-                        "summary": summary,
-                        "response_text": inference["response_text"],
-                        "response_json": inference["response_json"],
-                        "model_name": model_name,
-                        "provider": normalized_provider,
-                        "input_wh": inference["input_image_size_wh"],
-                        "viz_path": viz_path_str,
-                        "viz_error": viz_error,
+                        "images_processed": step_index,
+                        "total_abs_error": summary["total_abs_error"],
+                        "mae_per_class": summary["mae_per_class"],
+                        "exact_match_all_classes": int(summary["exact_match_all_classes"]),
                     },
+                    prefix="per_image",
+                    step=step_index,
                 )
-        except Exception as exc:
-            error_row = {
-                "image_id": image_id,
-                "file_name": image_record.get("file_name"),
-                "status": "error",
-                "error": repr(exc),
-            }
-            summaries.append(error_row)
-            if details_path is not None:
-                append_jsonl(details_path, {**error_row, "img_path": str(image_path)})
+            except Exception as exc:
+                error_row = {
+                    "image_id": image_id,
+                    "file_name": image_record.get("file_name"),
+                    "status": "error",
+                    "error": repr(exc),
+                }
+                summaries.append(error_row)
+                if save:
+                    append_jsonl(details_path, {**error_row, "img_path": str(image_path)})
+                log_wandb_metrics(
+                    wandb_run,
+                    {"images_processed": step_index, "images_error": 1},
+                    prefix="progress",
+                    step=step_index,
+                )
 
-    summary_df = pd.DataFrame(summaries)
-    per_class_df = pd.DataFrame(
-        [
-            {"class": class_name, "total_abs_error": total_abs_error}
-            for class_name, total_abs_error in per_class_abs_error.items()
-        ],
-        columns=["class", "total_abs_error"],
-    )
-    if not per_class_df.empty:
-        per_class_df = per_class_df.sort_values("total_abs_error", ascending=False)
+        summary_df = pd.DataFrame(summaries)
+        per_class_df = pd.DataFrame(
+            [
+                {"class": class_name, "total_abs_error": total_abs_error}
+                for class_name, total_abs_error in per_class_abs_error.items()
+            ],
+            columns=["class", "total_abs_error"],
+        )
+        if not per_class_df.empty:
+            per_class_df = per_class_df.sort_values("total_abs_error", ascending=False)
 
-    if run_dir is not None:
-        summary_df.to_csv(run_dir / "summary.csv", index=False)
-        per_class_df.to_csv(run_dir / "per_class_abs_error.csv", index=False)
+        if save:
+            summary_df.to_csv(run_dir / "summary.csv", index=False)
+            per_class_df.to_csv(run_dir / "per_class_abs_error.csv", index=False)
 
-    return {
-        "summary_df": summary_df,
-        "per_class_df": per_class_df,
-        "run_dir": str(run_dir) if run_dir is not None else None,
-        "classes_mode": normalize_classes_mode(classes_mode),
-        "provider": normalized_provider,
-        "model_name": model_name,
-        "max_images": max_images,
-    }
+        aggregate_summary = compute_dataset_aggregate_summary(summary_df)
+        log_wandb_metrics(wandb_run, aggregate_summary, prefix="dataset")
+        update_wandb_summary(wandb_run, {"status": "ok"})
+        update_wandb_summary(wandb_run, aggregate_summary, prefix="dataset")
+        wandb_run.log({"tables/per_image_summary": dataframe_to_wandb_table(summary_df)})
+        wandb_run.log({"tables/per_class_abs_error": dataframe_to_wandb_table(per_class_df)})
+        log_wandb_output_artifact(
+            wandb_run,
+            run_dir=run_dir,
+            artifact_name=f"{run_dir.name}-outputs",
+            include_paths=(
+                run_dir / "run.json",
+                run_dir / "per_image_details.jsonl",
+                run_dir / "summary.csv",
+                run_dir / "per_class_abs_error.csv",
+            ),
+        )
+
+        return {
+            "summary_df": summary_df,
+            "per_class_df": per_class_df,
+            "aggregate_summary": aggregate_summary,
+            "run_dir": str(run_dir),
+            "classes_mode": normalize_classes_mode(classes_mode),
+            "provider": normalized_provider,
+            "model_name": model_name,
+            "max_images": max_images,
+        }
+    except Exception:
+        update_wandb_summary(wandb_run, {"status": "failed"})
+        raise
+    finally:
+        wandb_run.finish()

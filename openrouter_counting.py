@@ -29,7 +29,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--env-file",
         type=Path,
-        help="Optional path to a .env file containing OPENROUTER_API_KEY.",
+        required=True,
+        help="Path to a .env file containing WANDB_API_KEY and any provider-specific credentials.",
     )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -131,11 +132,15 @@ def print_single_result(result: dict) -> None:
 def print_dataset_result(result: dict) -> None:
     summary_df = result["summary_df"]
     per_class_df = result["per_class_df"]
+    aggregate_summary = result.get("aggregate_summary")
 
     print(f"Finished dataset evaluation with provider: {result['provider']}")
     print(f"Finished dataset evaluation with model: {result['model_name']}")
     if result.get("run_dir"):
         print(f"Run directory: {result['run_dir']}")
+    if aggregate_summary:
+        print("Aggregate summary:")
+        print(json.dumps(aggregate_summary, indent=2))
 
     if not summary_df.empty:
         status_counts = summary_df["status"].value_counts(dropna=False).to_dict()
@@ -162,6 +167,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             initialize_provider_resources,
             load_env_file,
             normalize_provider,
+            validate_required_env_vars,
         )
     except ModuleNotFoundError as exc:
         print(
@@ -172,10 +178,11 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     loaded_env = load_env_file(args.env_file)
     if loaded_env is not None:
-        print(f"Loaded environment variables from {loaded_env}")
+        print(f"Loaded environment variables from {loaded_env.path}")
 
     try:
         provider = normalize_provider(args.provider)
+        validate_required_env_vars(provider=provider, env_load=loaded_env)
         model_name = args.model
         if provider == "openrouter" and not model_name:
             parser.error("--model is required when --provider openrouter.")
@@ -211,6 +218,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 provider=provider,
                 client=resources["client"],
                 sam3_runtime=resources["sam3_runtime"],
+                sam3_checkpoint=args.sam3_checkpoint,
             )
             print_single_result(result)
             return 0
@@ -226,6 +234,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             provider=provider,
             client=resources["client"],
             sam3_runtime=resources["sam3_runtime"],
+            sam3_checkpoint=args.sam3_checkpoint,
         )
         print_dataset_result(result)
         return 0

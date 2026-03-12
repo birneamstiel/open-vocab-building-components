@@ -1,13 +1,20 @@
-
-
-
 ### Setup
 ```
 uv venv
 source .venv/bin/activate
-uv pip install -r requirements.txt
+uv sync
 ```
 
+### Environment
+Create a `.env` file with:
+```
+WANDB_API_KEY=...
+WANDB_PROJECT=openrouter-counting-eval
+WANDB_ENTITY=...
+OPENROUTER_API_KEY=...
+```
+
+`WANDB_API_KEY` is required for both providers. `OPENROUTER_API_KEY` is required when `--provider openrouter`.
 
 ### Example usage
 ```
@@ -26,3 +33,8 @@ uv run python openrouter_counting.py eval-all \
   --model qwen/qwen2.5-vl-72b-instruct \
   --output-root runs
 ```
+
+Dataset runs log:
+- final aggregate dataset metrics
+- per-image summary and per-class error tables
+- core local output files as W&B artifacts
