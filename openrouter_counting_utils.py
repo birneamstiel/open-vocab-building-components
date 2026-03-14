@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import math
 import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -609,32 +610,76 @@ def evaluate_counts(
 
     rows = []
     abs_errors = []
+    squared_errors = []
+    abs_relative_errors = []
+    squared_relative_errors = []
     for class_name in eval_classes:
         gt_value = int(gt_counts.get(class_name, 0))
         pred_value = int(pred_counts.get(class_name, 0))
-        abs_error = abs(gt_value - pred_value)
+        signed_error = pred_value - gt_value
+        abs_error = abs(signed_error)
+        squared_error = signed_error ** 2
+        abs_relative_error = None
+        squared_relative_error = None
+        if gt_value > 0:
+            abs_relative_error = abs_error / gt_value
+            squared_relative_error = squared_error / gt_value
         abs_errors.append(abs_error)
+        squared_errors.append(squared_error)
+        if abs_relative_error is not None:
+            abs_relative_errors.append(abs_relative_error)
+        if squared_relative_error is not None:
+            squared_relative_errors.append(squared_relative_error)
         rows.append(
             {
                 "class": class_name,
                 "gt": gt_value,
                 "pred": pred_value,
+                "signed_error": signed_error,
                 "abs_error": abs_error,
+                "squared_error": squared_error,
+                "abs_relative_error": abs_relative_error,
+                "squared_relative_error": squared_relative_error,
             }
         )
 
-    dataframe = pd.DataFrame(rows, columns=["class", "gt", "pred", "abs_error"])
+    dataframe = pd.DataFrame(
+        rows,
+        columns=[
+            "class",
+            "gt",
+            "pred",
+            "signed_error",
+            "abs_error",
+            "squared_error",
+            "abs_relative_error",
+            "squared_relative_error",
+        ],
+    )
     if not dataframe.empty:
         dataframe = dataframe.sort_values(["abs_error", "class"], ascending=[False, True])
 
+    num_classes_eval = len(eval_classes)
+    num_relative_metric_classes = len(abs_relative_errors)
     total_gt = int(sum(gt_counts.values()))
     total_pred = int(sum(pred_counts.values()))
     summary = {
-        "num_classes_eval": len(eval_classes),
+        "num_classes_eval": num_classes_eval,
+        "num_relative_metric_classes": num_relative_metric_classes,
         "total_gt_objects": total_gt,
         "total_pred_objects": total_pred,
-        "total_abs_error": int(sum(abs_errors)),
-        "mae_per_class": float(sum(abs_errors) / max(1, len(eval_classes))),
+        "mae": float(sum(abs_errors) / max(1, num_classes_eval)),
+        "rmse": float(math.sqrt(sum(squared_errors) / max(1, num_classes_eval))),
+        "nae": (
+            float(sum(abs_relative_errors) / num_relative_metric_classes)
+            if num_relative_metric_classes
+            else 0.0
+        ),
+        "sre": (
+            float(math.sqrt(sum(squared_relative_errors) / num_relative_metric_classes))
+            if num_relative_metric_classes
+            else 0.0
+        ),
         "exact_match_all_classes": all(
             int(gt_counts.get(class_name, 0)) == int(pred_counts.get(class_name, 0))
             for class_name in eval_classes
@@ -668,6 +713,14 @@ def safe_stem(value: str) -> str:
         character if character.isalnum() or character in ("-", "_", ".") else "_"
         for character in value
     )
+
+
+def safe_wandb_key_component(value: Optional[str]) -> str:
+    if value is None:
+        return "unknown"
+    normalized = "".join(character if character.isalnum() else "_" for character in str(value))
+    normalized = normalized.strip("_")
+    return normalized or "unknown"
 
 
 def build_wandb_config(
@@ -750,6 +803,27 @@ def create_wandb_run(
     )
 
 
+def build_per_image_table() -> wandb.Table:
+    return wandb.Table(columns=[
+        "image_id",
+        "file_name",
+        "run_name",
+        "model_name",
+        "provider",
+        "raw_image",
+        "prediction_viz",
+        "mae",
+        "rmse",
+        "nae",
+        "sre",
+        "exact_match_all_classes",
+        "total_gt_objects",
+        "total_pred_objects",
+        "gt_counts_json",
+        "pred_counts_json",
+    ])
+
+
 def log_wandb_metrics(
     wandb_run: Optional[Any],
     metrics: Mapping[str, Any],
@@ -776,6 +850,18 @@ def update_wandb_summary(
         return
     for key, value in metrics.items():
         wandb_run.summary[f"{prefix}/{key}" if prefix else key] = value
+
+
+def update_wandb_per_image_summary(
+    wandb_run: Optional[Any],
+    file_name: Optional[str],
+    metrics: Mapping[str, Any],
+) -> None:
+    if wandb_run is None:
+        return
+    safe_file_name = safe_wandb_key_component(Path(file_name).name if file_name else None)
+    for key, value in metrics.items():
+        wandb_run.summary[f"image_{safe_file_name}_{key}"] = value
 
 
 def dataframe_to_wandb_table(dataframe: pd.DataFrame) -> wandb.Table:
@@ -812,10 +898,14 @@ def compute_dataset_aggregate_summary(summary_df: pd.DataFrame) -> Dict[str, Any
             "images_error": 0,
             "images_missing_file": 0,
             "exact_match_rate": 0.0,
-            "mean_total_abs_error_per_image": 0.0,
-            "median_total_abs_error_per_image": 0.0,
-            "mean_mae_per_class": 0.0,
-            "sum_total_abs_error": 0,
+            "mean_mae": 0.0,
+            "median_mae": 0.0,
+            "mean_rmse": 0.0,
+            "median_rmse": 0.0,
+            "mean_nae": 0.0,
+            "median_nae": 0.0,
+            "mean_sre": 0.0,
+            "median_sre": 0.0,
             "sum_total_gt_objects": 0,
             "sum_total_pred_objects": 0,
         }
@@ -847,10 +937,14 @@ def compute_dataset_aggregate_summary(summary_df: pd.DataFrame) -> Dict[str, Any
         "images_error": int(status_counts.get("error", 0)),
         "images_missing_file": int(status_counts.get("missing_file", 0)),
         "exact_match_rate": exact_match_rate,
-        "mean_total_abs_error_per_image": float_metric("total_abs_error", "mean"),
-        "median_total_abs_error_per_image": float_metric("total_abs_error", "median"),
-        "mean_mae_per_class": float_metric("mae_per_class", "mean"),
-        "sum_total_abs_error": int(round(float_metric("total_abs_error", "sum"))),
+        "mean_mae": float_metric("mae", "mean"),
+        "median_mae": float_metric("mae", "median"),
+        "mean_rmse": float_metric("rmse", "mean"),
+        "median_rmse": float_metric("rmse", "median"),
+        "mean_nae": float_metric("nae", "mean"),
+        "median_nae": float_metric("nae", "median"),
+        "mean_sre": float_metric("sre", "mean"),
+        "median_sre": float_metric("sre", "median"),
         "sum_total_gt_objects": int(round(float_metric("total_gt_objects", "sum"))),
         "sum_total_pred_objects": int(round(float_metric("total_pred_objects", "sum"))),
     }
@@ -1050,6 +1144,17 @@ def eval_one_image(
         if not save:
             update_wandb_summary(wandb_run, {"status": "ok"})
             log_wandb_metrics(wandb_run, summary, prefix="single")
+            update_wandb_summary(wandb_run, summary, prefix="single")
+            update_wandb_per_image_summary(
+                wandb_run,
+                str(image_record.get("file_name")) if image_record.get("file_name") else None,
+                {
+                    "mae": summary["mae"],
+                    "rmse": summary["rmse"],
+                    "nae": summary["nae"],
+                    "sre": summary["sre"],
+                },
+            )
             return result
 
         dataframe.to_csv(run_dir / "single_image_table.csv", index=False)
@@ -1078,6 +1183,16 @@ def eval_one_image(
         log_wandb_metrics(wandb_run, summary, prefix="single")
         update_wandb_summary(wandb_run, {"status": "ok"})
         update_wandb_summary(wandb_run, summary, prefix="single")
+        update_wandb_per_image_summary(
+            wandb_run,
+            str(image_record.get("file_name")) if image_record.get("file_name") else None,
+            {
+                "mae": summary["mae"],
+                "rmse": summary["rmse"],
+                "nae": summary["nae"],
+                "sre": summary["sre"],
+            },
+        )
         wandb_run.log({"tables/single_image_counts": dataframe_to_wandb_table(dataframe)})
         if result.get("viz_path"):
             wandb_run.log(
@@ -1123,6 +1238,7 @@ def eval_all_images(
 ) -> Dict[str, Any]:
     summaries = []
     per_class_abs_error: Counter[str] = Counter()
+    per_image_table = build_per_image_table()
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     details_path: Optional[Path] = None
     normalized_provider = normalize_provider(provider)
@@ -1230,6 +1346,31 @@ def eval_all_images(
                     **summary,
                 }
                 summaries.append(summary_row)
+                
+                raw_img_wb = wandb.Image(str(image_path), caption=str(image_record.get("file_name")))
+
+                pred_viz_wb = None
+                if viz_path_str:
+                    pred_viz_wb = wandb.Image(viz_path_str, caption=f"{model_name} prediction")
+
+                per_image_table.add_data(
+                    image_id,
+                    str(image_record.get("file_name")),
+                    wandb_run.name,
+                    model_name,
+                    normalized_provider,
+                    raw_img_wb,
+                    pred_viz_wb,
+                    summary["mae"],
+                    summary["rmse"],
+                    summary["nae"],
+                    summary["sre"],
+                    int(summary["exact_match_all_classes"]),
+                    summary["total_gt_objects"],
+                    summary["total_pred_objects"],
+                    json.dumps(gt_counts, ensure_ascii=False),
+                    json.dumps(pred_counts, ensure_ascii=False),
+                )
 
                 if save:
                     append_jsonl(
@@ -1257,12 +1398,24 @@ def eval_all_images(
                     {
                         "image_id": image_id,
                         "images_processed": step_index,
-                        "total_abs_error": summary["total_abs_error"],
-                        "mae_per_class": summary["mae_per_class"],
+                        "mae": summary["mae"],
+                        "rmse": summary["rmse"],
+                        "nae": summary["nae"],
+                        "sre": summary["sre"],
                         "exact_match_all_classes": int(summary["exact_match_all_classes"]),
                     },
                     prefix="per_image",
                     step=step_index,
+                )
+                update_wandb_per_image_summary(
+                    wandb_run,
+                    str(image_record.get("file_name")) if image_record.get("file_name") else None,
+                    {
+                        "mae": summary["mae"],
+                        "rmse": summary["rmse"],
+                        "nae": summary["nae"],
+                        "sre": summary["sre"],
+                    },
                 )
             except Exception as exc:
                 error_row = {
@@ -1302,6 +1455,7 @@ def eval_all_images(
         update_wandb_summary(wandb_run, aggregate_summary, prefix="dataset")
         wandb_run.log({"tables/per_image_summary": dataframe_to_wandb_table(summary_df)})
         wandb_run.log({"tables/per_class_abs_error": dataframe_to_wandb_table(per_class_df)})
+        wandb_run.log({"tables/per_image_examples": per_image_table})
         log_wandb_output_artifact(
             wandb_run,
             run_dir=run_dir,
