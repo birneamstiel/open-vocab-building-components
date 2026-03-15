@@ -28,6 +28,8 @@ SYNCED_DATASET_JSON_HINT = SYNCED_DATASET_ROOT / "annotations.json"
 DEFAULT_CLASSES_MODE = "present_only"
 VALID_CLASSES_MODES = ("present_only", "all")
 VALID_PROVIDERS = ("openrouter", "sam3")
+VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
+DEFAULT_REASONING_EFFORT = "low"
 DEFAULT_WANDB_PROJECT = "openrouter-counting-eval"
 WANDB_REQUIRED_ENV_VARS = ("WANDB_API_KEY",)
 
@@ -218,6 +220,28 @@ def normalize_provider(provider: str) -> str:
     raise ValueError(
         f"Unsupported provider '{provider}'. Choose from: {', '.join(VALID_PROVIDERS)}."
     )
+
+
+def normalize_reasoning_effort(reasoning_effort: Optional[str] = None) -> str:
+    if reasoning_effort is None:
+        return DEFAULT_REASONING_EFFORT
+    normalized = reasoning_effort.strip().lower()
+    if normalized in VALID_REASONING_EFFORTS:
+        return normalized
+    raise ValueError(
+        "Unsupported reasoning effort "
+        f"'{reasoning_effort}'. Choose from: {', '.join(VALID_REASONING_EFFORTS)}."
+    )
+
+
+def resolve_effective_reasoning_effort(
+    provider: str,
+    reasoning_effort: Optional[str] = None,
+) -> Optional[str]:
+    normalized_effort = normalize_reasoning_effort(reasoning_effort)
+    if normalize_provider(provider) != "openrouter":
+        return None
+    return normalized_effort
 
 
 def load_env_file(env_path: Optional[Union[Path, str]] = None) -> Optional[EnvLoadResult]:
@@ -486,6 +510,7 @@ def run_openrouter_inference_on_image(
     pil_image: Image.Image,
     classes: Sequence[str],
     model_name: str,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
     client: Optional[OpenAI] = None,
 ) -> Dict[str, Any]:
     model_config = infer_model_config(model_name)
@@ -494,6 +519,7 @@ def run_openrouter_inference_on_image(
     response_format = build_detection_response_format(classes)
     image_data_url = pil_to_data_url(resized_image)
     openrouter_client = client or create_openrouter_client()
+    normalized_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
 
     response = openrouter_client.chat.completions.create(
         model=model_config.openrouter_model,
@@ -508,6 +534,11 @@ def run_openrouter_inference_on_image(
             }
         ],
         response_format=response_format,
+        extra_body={
+            "reasoning": {
+                "effort": normalized_reasoning_effort,
+            }
+        },
     )
 
     content = response.choices[0].message.content
@@ -561,6 +592,7 @@ def run_inference_on_image(
     image_path: Union[Path, str],
     classes: Sequence[str],
     model_name: str,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     client: Optional[OpenAI] = None,
     sam3_runtime: Optional[Sam3Runtime] = None,
     conf_threshold: Optional[float] = None,
@@ -571,6 +603,7 @@ def run_inference_on_image(
             pil_image=pil_image,
             classes=classes,
             model_name=model_name,
+            reasoning_effort=normalize_reasoning_effort(reasoning_effort),
             client=client,
         )
 
@@ -735,6 +768,7 @@ def build_wandb_config(
     run_dir: Path,
     max_images: Optional[int] = None,
     image_name: Optional[str] = None,
+    reasoning_effort_used: Optional[str] = None,
     sam3_checkpoint: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
     config: Dict[str, Any] = {
@@ -750,6 +784,7 @@ def build_wandb_config(
         "num_images_in_coco": dataset.num_images,
         "num_annotations_in_coco": dataset.num_annotations,
         "num_classes_in_coco": len(dataset.all_classes),
+        "reasoning_effort_used": reasoning_effort_used,
     }
     if max_images is not None:
         config["max_images"] = max_images
@@ -772,6 +807,7 @@ def create_wandb_run(
     run_dir: Path,
     max_images: Optional[int] = None,
     image_name: Optional[str] = None,
+    reasoning_effort_used: Optional[str] = None,
     sam3_checkpoint: Optional[Union[Path, str]] = None,
 ) -> Any:
     require_wandb_api_key()
@@ -798,6 +834,7 @@ def create_wandb_run(
             run_dir=run_dir,
             max_images=max_images,
             image_name=image_name,
+            reasoning_effort_used=reasoning_effort_used,
             sam3_checkpoint=sam3_checkpoint,
         ),
     )
@@ -1062,6 +1099,7 @@ def eval_one_image(
     run_name: Optional[str] = None,
     save: bool = True,
     conf_threshold: Optional[float] = None,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     provider: str = "openrouter",
     client: Optional[OpenAI] = None,
     sam3_runtime: Optional[Sam3Runtime] = None,
@@ -1076,6 +1114,11 @@ def eval_one_image(
     )
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     normalized_provider = normalize_provider(provider)
+    requested_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+    effective_reasoning_effort = resolve_effective_reasoning_effort(
+        normalized_provider,
+        requested_reasoning_effort,
+    )
     write_json(
         run_dir / "run.json",
         {
@@ -1088,6 +1131,7 @@ def eval_one_image(
             "model_name": model_name,
             "provider": normalized_provider,
             "conf_threshold": conf_threshold,
+            "reasoning_effort_used": effective_reasoning_effort,
             "sam3_checkpoint": str(Path(sam3_checkpoint).expanduser().resolve())
             if sam3_checkpoint is not None
             else None,
@@ -1103,7 +1147,14 @@ def eval_one_image(
         output_root=output_root,
         run_dir=run_dir,
         image_name=str(image_record.get("file_name")),
+        reasoning_effort_used=effective_reasoning_effort,
         sam3_checkpoint=sam3_checkpoint,
+    )
+    update_wandb_summary(
+        wandb_run,
+        {
+            "reasoning_effort_used": effective_reasoning_effort,
+        },
     )
 
     try:
@@ -1114,6 +1165,7 @@ def eval_one_image(
             image_path=image_path,
             classes=classes_for_prompt,
             model_name=model_name,
+            reasoning_effort=requested_reasoning_effort,
             client=client,
             sam3_runtime=sam3_runtime,
             conf_threshold=conf_threshold,
@@ -1137,6 +1189,7 @@ def eval_one_image(
             "input_wh": inference["input_image_size_wh"],
             "classes_mode": normalize_classes_mode(classes_mode),
             "classes_for_prompt": classes_for_prompt,
+            "reasoning_effort_used": effective_reasoning_effort,
             "df": dataframe,
             "run_dir": str(run_dir),
         }
@@ -1231,6 +1284,7 @@ def eval_all_images(
     max_images: Optional[int] = None,
     save: bool = True,
     conf_threshold: Optional[float] = None,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     provider: str = "openrouter",
     client: Optional[OpenAI] = None,
     sam3_runtime: Optional[Sam3Runtime] = None,
@@ -1242,6 +1296,11 @@ def eval_all_images(
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     details_path: Optional[Path] = None
     normalized_provider = normalize_provider(provider)
+    requested_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+    effective_reasoning_effort = resolve_effective_reasoning_effort(
+        normalized_provider,
+        requested_reasoning_effort,
+    )
     details_path = run_dir / "per_image_details.jsonl"
     write_json(
         run_dir / "run.json",
@@ -1255,6 +1314,8 @@ def eval_all_images(
             "provider": normalized_provider,
             "num_images_in_coco": dataset.num_images,
             "conf_threshold": conf_threshold,
+            "reasoning_effort_requested": requested_reasoning_effort,
+            "reasoning_effort_used": effective_reasoning_effort,
             "sam3_checkpoint": str(Path(sam3_checkpoint).expanduser().resolve())
             if sam3_checkpoint is not None
             else None,
@@ -1270,7 +1331,14 @@ def eval_all_images(
         output_root=output_root,
         run_dir=run_dir,
         max_images=max_images,
+        reasoning_effort_used=effective_reasoning_effort,
         sam3_checkpoint=sam3_checkpoint,
+    )
+    update_wandb_summary(
+        wandb_run,
+        {
+            "reasoning_effort_used": effective_reasoning_effort,
+        },
     )
 
     try:
@@ -1310,6 +1378,7 @@ def eval_all_images(
                     image_path=image_path,
                     classes=classes_for_prompt,
                     model_name=model_name,
+                    reasoning_effort=requested_reasoning_effort,
                     client=client,
                     sam3_runtime=sam3_runtime,
                     conf_threshold=conf_threshold,
@@ -1389,6 +1458,7 @@ def eval_all_images(
                             "model_name": model_name,
                             "provider": normalized_provider,
                             "input_wh": inference["input_image_size_wh"],
+                            "reasoning_effort_used": effective_reasoning_effort,
                             "viz_path": viz_path_str,
                             "viz_error": viz_error,
                         },

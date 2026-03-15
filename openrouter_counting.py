@@ -14,6 +14,8 @@ SYNCED_DATASET_JSON_HINT = Path(
 )
 VALID_CLASSES_MODES = ("present_only", "all")
 VALID_PROVIDERS = ("openrouter", "sam3")
+VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
+DEFAULT_REASONING_EFFORT = "low"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -80,6 +82,15 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional confidence threshold applied before counting detections.",
+    )
+    shared.add_argument(
+        "--reasoning-effort",
+        choices=VALID_REASONING_EFFORTS,
+        default=DEFAULT_REASONING_EFFORT,
+        help=(
+            "OpenRouter reasoning effort. Ignored for local SAM3 runs. "
+            f"Defaults to {DEFAULT_REASONING_EFFORT}."
+        ),
     )
 
     eval_one_parser = subparsers.add_parser(
@@ -215,6 +226,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 run_name=args.run_name,
                 classes_mode=args.classes_mode,
                 conf_threshold=args.conf_threshold,
+                reasoning_effort=args.reasoning_effort,
                 provider=provider,
                 client=resources["client"],
                 sam3_runtime=resources["sam3_runtime"],
@@ -231,6 +243,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             classes_mode=args.classes_mode,
             max_images=args.max_images,
             conf_threshold=args.conf_threshold,
+            reasoning_effort=args.reasoning_effort,
             provider=provider,
             client=resources["client"],
             sam3_runtime=resources["sam3_runtime"],
