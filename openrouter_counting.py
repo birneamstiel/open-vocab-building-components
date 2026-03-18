@@ -13,7 +13,7 @@ SYNCED_DATASET_JSON_HINT = Path(
     "labelme-test/dataset_coco/annotations.json"
 )
 VALID_CLASSES_MODES = ("present_only", "all")
-VALID_PROVIDERS = ("openrouter", "sam3")
+VALID_PROVIDERS = ("openrouter", "sam3", "yoloe")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
 DEFAULT_REASONING_EFFORT = "low"
 
@@ -21,7 +21,7 @@ DEFAULT_REASONING_EFFORT = "low"
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Evaluate OpenRouter or local SAM3 detections on a COCO-like dataset for object counting."
+            "Evaluate OpenRouter or local SAM3/YOLOE detections on a COCO-like dataset for object counting."
         ),
         epilog=(
             "Example synced dataset JSON: "
@@ -53,7 +53,10 @@ def build_parser() -> argparse.ArgumentParser:
     shared.add_argument(
         "--model",
         default=None,
-        help="OpenRouter model id or an optional run label for local SAM3 mode.",
+        help=(
+            "OpenRouter model id, optional run label for local SAM3 mode, "
+            "or YOLOE model size/checkpoint. For --provider yoloe, defaults to yoloe-11l-seg.pt."
+        ),
     )
     shared.add_argument(
         "--sam3-checkpoint",
@@ -88,7 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_REASONING_EFFORTS,
         default=DEFAULT_REASONING_EFFORT,
         help=(
-            "OpenRouter reasoning effort. Ignored for local SAM3 runs. "
+            "OpenRouter reasoning effort. Ignored for local SAM3 and YOLOE runs. "
             f"Defaults to {DEFAULT_REASONING_EFFORT}."
         ),
     )
@@ -203,9 +206,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         dataset = CocoDataset.from_path(args.coco_json)
         resources = initialize_provider_resources(
             provider=provider,
+            model_name=model_name,
             conf_threshold=args.conf_threshold,
             sam3_checkpoint=args.sam3_checkpoint,
         )
+        if provider == "yoloe":
+            model_name = resources["yoloe_runtime"].checkpoint_name
     except Exception as exc:
         print(f"Setup failed: {exc}", file=sys.stderr)
         return 1
@@ -230,6 +236,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 provider=provider,
                 client=resources["client"],
                 sam3_runtime=resources["sam3_runtime"],
+                yoloe_runtime=resources["yoloe_runtime"],
                 sam3_checkpoint=args.sam3_checkpoint,
             )
             print_single_result(result)
@@ -247,6 +254,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             provider=provider,
             client=resources["client"],
             sam3_runtime=resources["sam3_runtime"],
+            yoloe_runtime=resources["yoloe_runtime"],
             sam3_checkpoint=args.sam3_checkpoint,
         )
         print_dataset_result(result)

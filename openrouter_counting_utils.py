@@ -18,6 +18,7 @@ from PIL import Image
 from tqdm import tqdm
 
 from sam3_inference import Sam3Runtime, load_sam3_runtime, run_sam3_multiclass_inference
+from yoloe_inference import YoloeRuntime, load_yoloe_runtime, run_yoloe_inference
 
 SYNCED_DATASET_ROOT = Path(
     ""
@@ -27,7 +28,7 @@ SYNCED_DATASET_ROOT = Path(
 SYNCED_DATASET_JSON_HINT = SYNCED_DATASET_ROOT / "annotations.json"
 DEFAULT_CLASSES_MODE = "present_only"
 VALID_CLASSES_MODES = ("present_only", "all")
-VALID_PROVIDERS = ("openrouter", "sam3")
+VALID_PROVIDERS = ("openrouter", "sam3", "yoloe")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
 DEFAULT_REASONING_EFFORT = "low"
 DEFAULT_WANDB_PROJECT = "openrouter-counting-eval"
@@ -213,6 +214,7 @@ def normalize_provider(provider: str) -> str:
         "open-router": "openrouter",
         "local": "sam3",
         "sam": "sam3",
+        "yolo-e": "yoloe",
     }
     resolved = aliases.get(normalized, normalized)
     if resolved in VALID_PROVIDERS:
@@ -340,6 +342,7 @@ def create_openrouter_client() -> OpenAI:
 
 def initialize_provider_resources(
     provider: str,
+    model_name: Optional[str] = None,
     conf_threshold: Optional[float] = None,
     sam3_checkpoint: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
@@ -348,18 +351,113 @@ def initialize_provider_resources(
         "provider": normalized_provider,
         "client": None,
         "sam3_runtime": None,
+        "yoloe_runtime": None,
     }
     if normalized_provider == "openrouter":
         resources["client"] = create_openrouter_client()
         return resources
 
-    resources["sam3_runtime"] = load_sam3_runtime(
-        checkpoint_path=str(Path(sam3_checkpoint).expanduser().resolve())
-        if sam3_checkpoint is not None
-        else None,
+    if normalized_provider == "sam3":
+        resources["sam3_runtime"] = load_sam3_runtime(
+            checkpoint_path=str(Path(sam3_checkpoint).expanduser().resolve())
+            if sam3_checkpoint is not None
+            else None,
+            threshold=conf_threshold if conf_threshold is not None else 0.5,
+        )
+        return resources
+
+    resources["yoloe_runtime"] = load_yoloe_runtime(
+        model_name=model_name,
         threshold=conf_threshold if conf_threshold is not None else 0.5,
     )
     return resources
+
+
+def run_yoloe_inference_on_image(
+    image_path: Union[Path, str],
+    classes: Sequence[str],
+    yoloe_runtime: YoloeRuntime,
+    conf_threshold: Optional[float] = None,
+) -> Dict[str, Any]:
+    inference = run_yoloe_inference(
+        image_path=image_path,
+        class_names=classes,
+        runtime=yoloe_runtime,
+        threshold=conf_threshold if conf_threshold is not None else yoloe_runtime.threshold,
+    )
+    response_json = {"detections": inference["detections"]}
+    return {
+        "response_text": json.dumps(response_json, ensure_ascii=False),
+        "response_json": response_json,
+        "detections": inference["detections"],
+        "input_image_size_wh": inference["input_image_size_wh"],
+        "yoloe_serialized_response": inference["serialized_response"],
+    }
+
+
+def run_sam3_inference_on_image(
+    image_path: Union[Path, str],
+    classes: Sequence[str],
+    sam3_runtime: Sam3Runtime,
+    conf_threshold: Optional[float] = None,
+) -> Dict[str, Any]:
+    inference = run_sam3_multiclass_inference(
+        image_path=image_path,
+        class_names=classes,
+        runtime=sam3_runtime,
+        threshold=conf_threshold if conf_threshold is not None else sam3_runtime.threshold,
+    )
+    response_json = {"detections": inference["detections"]}
+    return {
+        "response_text": json.dumps(response_json, ensure_ascii=False),
+        "response_json": response_json,
+        "detections": inference["detections"],
+        "input_image_size_wh": inference["input_image_size_wh"],
+        "sam3_serialized_response": inference["serialized_response"],
+    }
+
+
+def run_inference_on_image(
+    provider: str,
+    pil_image: Image.Image,
+    image_path: Union[Path, str],
+    classes: Sequence[str],
+    model_name: str,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
+    client: Optional[OpenAI] = None,
+    sam3_runtime: Optional[Sam3Runtime] = None,
+    yoloe_runtime: Optional[YoloeRuntime] = None,
+    conf_threshold: Optional[float] = None,
+) -> Dict[str, Any]:
+    normalized_provider = normalize_provider(provider)
+    if normalized_provider == "openrouter":
+        return run_openrouter_inference_on_image(
+            pil_image=pil_image,
+            classes=classes,
+            model_name=model_name,
+            reasoning_effort=normalize_reasoning_effort(reasoning_effort),
+            client=client,
+        )
+
+    if normalized_provider == "sam3":
+        if sam3_runtime is None:
+            raise RuntimeError("SAM3 inference requested without an initialized SAM3 runtime.")
+        return run_sam3_inference_on_image(
+            image_path=image_path,
+            classes=classes,
+            sam3_runtime=sam3_runtime,
+            conf_threshold=conf_threshold,
+        )
+
+    if yoloe_runtime is None:
+        raise RuntimeError("YOLOE inference requested without an initialized YOLOE runtime.")
+
+    return run_yoloe_inference_on_image(
+        image_path=image_path,
+        classes=classes,
+        yoloe_runtime=yoloe_runtime,
+        conf_threshold=conf_threshold,
+    )
 
 
 def infer_model_config(model_name: str) -> ModelConfig:
@@ -562,60 +660,6 @@ def run_openrouter_inference_on_image(
         "model_config": model_config,
         "input_image_size_wh": resized_image.size,
     }
-
-
-def run_sam3_inference_on_image(
-    image_path: Union[Path, str],
-    classes: Sequence[str],
-    sam3_runtime: Sam3Runtime,
-    conf_threshold: Optional[float] = None,
-) -> Dict[str, Any]:
-    inference = run_sam3_multiclass_inference(
-        image_path=image_path,
-        class_names=classes,
-        runtime=sam3_runtime,
-        threshold=conf_threshold if conf_threshold is not None else sam3_runtime.threshold,
-    )
-    response_json = {"detections": inference["detections"]}
-    return {
-        "response_text": json.dumps(response_json, ensure_ascii=False),
-        "response_json": response_json,
-        "detections": inference["detections"],
-        "input_image_size_wh": inference["input_image_size_wh"],
-        "sam3_serialized_response": inference["serialized_response"],
-    }
-
-
-def run_inference_on_image(
-    provider: str,
-    pil_image: Image.Image,
-    image_path: Union[Path, str],
-    classes: Sequence[str],
-    model_name: str,
-    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
-    client: Optional[OpenAI] = None,
-    sam3_runtime: Optional[Sam3Runtime] = None,
-    conf_threshold: Optional[float] = None,
-) -> Dict[str, Any]:
-    normalized_provider = normalize_provider(provider)
-    if normalized_provider == "openrouter":
-        return run_openrouter_inference_on_image(
-            pil_image=pil_image,
-            classes=classes,
-            model_name=model_name,
-            reasoning_effort=normalize_reasoning_effort(reasoning_effort),
-            client=client,
-        )
-
-    if sam3_runtime is None:
-        raise RuntimeError("SAM3 inference requested without an initialized SAM3 runtime.")
-
-    return run_sam3_inference_on_image(
-        image_path=image_path,
-        classes=classes,
-        sam3_runtime=sam3_runtime,
-        conf_threshold=conf_threshold,
-    )
 
 
 def pred_counts_from_detection_json(
@@ -1103,6 +1147,7 @@ def eval_one_image(
     provider: str = "openrouter",
     client: Optional[OpenAI] = None,
     sam3_runtime: Optional[Sam3Runtime] = None,
+    yoloe_runtime: Optional[YoloeRuntime] = None,
     sam3_checkpoint: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
     image_record = dataset.get_image_record(image_id=image_id, file_name=image_name)
@@ -1168,6 +1213,7 @@ def eval_one_image(
             reasoning_effort=requested_reasoning_effort,
             client=client,
             sam3_runtime=sam3_runtime,
+            yoloe_runtime=yoloe_runtime,
             conf_threshold=conf_threshold,
         )
         pred_counts = pred_counts_from_detection_json(
@@ -1288,6 +1334,7 @@ def eval_all_images(
     provider: str = "openrouter",
     client: Optional[OpenAI] = None,
     sam3_runtime: Optional[Sam3Runtime] = None,
+    yoloe_runtime: Optional[YoloeRuntime] = None,
     sam3_checkpoint: Optional[Union[Path, str]] = None,
 ) -> Dict[str, Any]:
     summaries = []
@@ -1381,6 +1428,7 @@ def eval_all_images(
                     reasoning_effort=requested_reasoning_effort,
                     client=client,
                     sam3_runtime=sam3_runtime,
+                    yoloe_runtime=yoloe_runtime,
                     conf_threshold=conf_threshold,
                 )
                 pred_counts = pred_counts_from_detection_json(
