@@ -1,0 +1,1392 @@
+from __future__ import annotations
+
+import contextlib
+import copy
+import io
+import json
+from collections import defaultdict
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+
+import pandas as pd
+import pycocotools.mask as mask_utils
+import wandb
+from openai import OpenAI
+from PIL import Image
+from pycocotools.coco import COCO
+from pycocotools.cocoeval import COCOeval
+from tqdm import tqdm
+
+from openrouter_counting_utils import (
+    CocoDataset,
+    DEFAULT_CLASSES_MODE,
+    DEFAULT_REASONING_EFFORT,
+    append_jsonl,
+    create_openrouter_client,
+    create_wandb_run,
+    dataframe_to_wandb_table,
+    extract_json_text,
+    infer_model_config,
+    log_wandb_metrics,
+    log_wandb_output_artifact,
+    make_run_dir,
+    normalize_classes_mode,
+    normalize_provider,
+    normalize_reasoning_effort,
+    pil_to_data_url,
+    resize_preserving_aspect,
+    resolve_effective_reasoning_effort,
+    update_wandb_summary,
+    write_json,
+)
+
+if TYPE_CHECKING:
+    from sam3_inference import Sam3Runtime
+    from yoloe_inference import YoloeRuntime
+
+VALID_IOU_TYPES = ("bbox", "segm")
+VALID_IOU_TYPE_ARGS = ("bbox", "segm", "both")
+DEFAULT_AP_WANDB_PROJECT = "long-tail-open-vocabulary-coco-ap"
+COCO_STAT_INDEX = {
+    "AP": 0,
+    "AP50": 1,
+    "AP75": 2,
+    "AP_small": 3,
+    "AP_medium": 4,
+    "AP_large": 5,
+    "AR_1": 6,
+    "AR_10": 7,
+    "AR_100": 8,
+}
+
+
+def normalize_iou_types(iou_type: Union[str, Sequence[str]]) -> List[str]:
+    if isinstance(iou_type, str):
+        normalized = iou_type.strip().lower()
+        if normalized == "both":
+            return list(VALID_IOU_TYPES)
+        if normalized in VALID_IOU_TYPES:
+            return [normalized]
+        raise ValueError(
+            f"Unsupported iou_type '{iou_type}'. Choose from: {', '.join(VALID_IOU_TYPE_ARGS)}."
+        )
+
+    resolved: List[str] = []
+    for item in iou_type:
+        normalized_item = item.strip().lower()
+        if normalized_item not in VALID_IOU_TYPES:
+            raise ValueError(
+                f"Unsupported iou_type '{item}'. Choose from: {', '.join(VALID_IOU_TYPE_ARGS)}."
+            )
+        if normalized_item not in resolved:
+            resolved.append(normalized_item)
+    if not resolved:
+        raise ValueError("At least one IoU type is required.")
+    return resolved
+
+
+def dataset_name_from_coco(dataset: CocoDataset) -> str:
+    info = dataset.coco.get("info")
+    if isinstance(info, Mapping):
+        for key in ("dataset_name", "name", "description"):
+            value = info.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return dataset.coco_json_path.stem
+
+
+def category_name_to_id_map(dataset: CocoDataset) -> Dict[str, int]:
+    return {
+        str(category_name): int(category_id)
+        for category_id, category_name in dataset.cat_id_to_name.items()
+    }
+
+
+def selected_category_ids(dataset: CocoDataset, image_ids: Sequence[int]) -> List[int]:
+    selected_image_ids = {int(image_id) for image_id in image_ids}
+    category_ids = {
+        int(annotation["category_id"])
+        for annotation in dataset.coco.get("annotations", [])
+        if int(annotation["image_id"]) in selected_image_ids
+    }
+    return sorted(category_ids)
+
+
+def gt_instance_counts_for_categories(
+    dataset: CocoDataset,
+    image_ids: Sequence[int],
+) -> Dict[int, int]:
+    selected_image_ids = {int(image_id) for image_id in image_ids}
+    counts: Dict[int, int] = defaultdict(int)
+    for annotation in dataset.coco.get("annotations", []):
+        if int(annotation["image_id"]) in selected_image_ids:
+            counts[int(annotation["category_id"])] += 1
+    return dict(counts)
+
+
+def build_ap_response_format(
+    classes: Sequence[str],
+    *,
+    include_segmentation: bool,
+) -> Dict[str, Any]:
+    class_list = list(classes)
+    polygon_schema = {
+        "type": "array",
+        "items": {"type": "number", "minimum": 0, "maximum": 1000},
+        "minItems": 6,
+    }
+    detection_properties: Dict[str, Any] = {
+        "label": {
+            "type": "string",
+            "enum": class_list,
+            "description": "Exact class name from the allowed class list.",
+        },
+        "confidence": {
+            "type": "number",
+            "minimum": 0.0,
+            "maximum": 1.0,
+        },
+        "box_2d": {
+            "type": "object",
+            "properties": {
+                "xmin": {"type": "number", "minimum": 0, "maximum": 1000},
+                "ymin": {"type": "number", "minimum": 0, "maximum": 1000},
+                "xmax": {"type": "number", "minimum": 0, "maximum": 1000},
+                "ymax": {"type": "number", "minimum": 0, "maximum": 1000},
+            },
+            "required": ["xmin", "ymin", "xmax", "ymax"],
+            "additionalProperties": False,
+        },
+    }
+    required_fields = ["label", "confidence", "box_2d"]
+    if include_segmentation:
+        detection_properties["segmentation"] = {
+            "type": "object",
+            "properties": {
+                "polygons": {
+                    "type": "array",
+                    "items": polygon_schema,
+                }
+            },
+            "required": ["polygons"],
+            "additionalProperties": False,
+        }
+        required_fields.append("segmentation")
+
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "coco_ap_detections",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "detections": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": detection_properties,
+                            "required": required_fields,
+                            "additionalProperties": False,
+                        },
+                    }
+                },
+                "required": ["detections"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
+def build_ap_prompt(classes: Sequence[str], *, include_segmentation: bool) -> str:
+    class_list = ", ".join(classes)
+    prompt = (
+        "Carefully examine this image and detect every visible object instance.\n\n"
+        "Return detections only for the valid object classes listed below.\n"
+        "Bounding boxes must be tight and normalized to the 0-1000 range.\n"
+        "If there are no objects, return an empty detections list.\n"
+    )
+    if include_segmentation:
+        prompt += (
+            "For every detection, also return one or more polygon segmentations.\n"
+            "Each polygon must be normalized to the 0-1000 range, tightly follow the visible object, "
+            "and contain at least 3 points represented as [x1, y1, x2, y2, ...].\n"
+        )
+    prompt += f"\nValid object classes: {class_list}\n"
+    return prompt
+
+
+def parse_ap_response(response_text: str) -> Dict[str, Any]:
+    data = json.loads(extract_json_text(response_text))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected a JSON object response, got {type(data).__name__}.")
+    detections = data.get("detections")
+    if not isinstance(detections, list):
+        raise ValueError("Structured output is missing a 'detections' list.")
+    return data
+
+
+def run_openrouter_ap_inference_on_image(
+    pil_image: Image.Image,
+    classes: Sequence[str],
+    model_name: str,
+    *,
+    include_segmentation: bool,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    client: Optional[OpenAI] = None,
+) -> Dict[str, Any]:
+    model_config = infer_model_config(model_name)
+    resized_image = resize_preserving_aspect(pil_image, model_config.resize_long_edge)
+    prompt = build_ap_prompt(classes, include_segmentation=include_segmentation)
+    response_format = build_ap_response_format(
+        classes=classes,
+        include_segmentation=include_segmentation,
+    )
+    image_data_url = pil_to_data_url(resized_image)
+    openrouter_client = client or create_openrouter_client()
+    normalized_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+
+    response = openrouter_client.chat.completions.create(
+        model=model_config.openrouter_model,
+        temperature=model_config.temperature,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+        ],
+        response_format=response_format,
+        extra_body={
+            "reasoning": {
+                "effort": normalized_reasoning_effort,
+            }
+        },
+    )
+
+    content = response.choices[0].message.content
+    if isinstance(content, list):
+        parts: List[str] = []
+        for part in content:
+            if isinstance(part, dict):
+                parts.append(str(part.get("text", "")))
+            else:
+                parts.append(str(part))
+        content = "".join(parts)
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("The OpenRouter response did not contain a JSON text payload.")
+
+    response_json = parse_ap_response(content)
+    return {
+        "response_text": content,
+        "response_json": response_json,
+        "input_image_size_wh": resized_image.size,
+    }
+
+
+def normalize_polygon_list(raw_polygons: Any) -> List[List[float]]:
+    if not isinstance(raw_polygons, list):
+        raise ValueError("Segmentation polygons must be a list.")
+    if raw_polygons and all(isinstance(value, (int, float)) for value in raw_polygons):
+        polygons = [raw_polygons]
+    else:
+        polygons = raw_polygons
+    normalized: List[List[float]] = []
+    for polygon in polygons:
+        if not isinstance(polygon, list):
+            raise ValueError("Each polygon must be a list of coordinates.")
+        if len(polygon) < 6 or len(polygon) % 2 != 0:
+            raise ValueError("Each polygon must contain an even number of coordinates and at least 3 points.")
+        normalized.append([float(value) for value in polygon])
+    return normalized
+
+
+def normalized_polygons_to_absolute(
+    polygons: Sequence[Sequence[float]],
+    image_size_wh: Tuple[int, int],
+) -> List[List[float]]:
+    width, height = image_size_wh
+    absolute: List[List[float]] = []
+    for polygon in polygons:
+        coordinates: List[float] = []
+        for index, value in enumerate(polygon):
+            if index % 2 == 0:
+                coordinates.append(max(0.0, min(width, float(value) / 1000.0 * width)))
+            else:
+                coordinates.append(max(0.0, min(height, float(value) / 1000.0 * height)))
+        absolute.append(coordinates)
+    return absolute
+
+
+def segmentation_to_coco_rle(
+    segmentation: Any,
+    *,
+    image_height: int,
+    image_width: int,
+) -> Dict[str, Any]:
+    if segmentation is None:
+        raise ValueError("Segmentation is required.")
+
+    if isinstance(segmentation, list):
+        polygons = normalize_polygon_list(segmentation)
+        rles = mask_utils.frPyObjects(polygons, image_height, image_width)
+        rle = mask_utils.merge(rles) if isinstance(rles, list) else rles
+    elif isinstance(segmentation, Mapping):
+        if "counts" not in segmentation:
+            raise ValueError("RLE segmentation is missing 'counts'.")
+        if "size" in segmentation:
+            size = segmentation["size"]
+            if (
+                not isinstance(size, Sequence)
+                or len(size) != 2
+            ):
+                raise ValueError("RLE segmentation 'size' must contain [height, width].")
+            rle = {
+                "size": [int(size[0]), int(size[1])],
+                "counts": segmentation["counts"],
+            }
+        else:
+            rle = mask_utils.frPyObjects(
+                {"size": [image_height, image_width], "counts": segmentation["counts"]},
+                image_height,
+                image_width,
+            )
+    else:
+        raise ValueError("Unsupported segmentation type.")
+
+    area = float(mask_utils.area(rle))
+    if area <= 0:
+        raise ValueError("Segmentation area must be positive.")
+    counts = rle["counts"]
+    if isinstance(counts, bytes):
+        counts = counts.decode("utf-8")
+    return {
+        "size": [int(rle["size"][0]), int(rle["size"][1])],
+        "counts": counts,
+    }
+
+
+def normalized_box_to_coco_bbox(
+    box: Mapping[str, Any],
+    image_size_wh: Tuple[int, int],
+) -> List[float]:
+    width, height = image_size_wh
+    x1 = max(0.0, min(width, float(box["xmin"]) / 1000.0 * width))
+    y1 = max(0.0, min(height, float(box["ymin"]) / 1000.0 * height))
+    x2 = max(0.0, min(width, float(box["xmax"]) / 1000.0 * width))
+    y2 = max(0.0, min(height, float(box["ymax"]) / 1000.0 * height))
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("Bounding box must have positive area.")
+    return [x1, y1, x2 - x1, y2 - y1]
+
+
+def sanitize_coco_bbox(
+    bbox: Sequence[Any],
+    *,
+    image_width: int,
+    image_height: int,
+) -> List[float]:
+    if len(bbox) != 4:
+        raise ValueError("COCO bbox must contain 4 values.")
+    x, y, width, height = [float(value) for value in bbox]
+    if width < 0 or height < 0:
+        raise ValueError("COCO bbox width and height must be non-negative.")
+    x1 = max(0.0, min(float(image_width), x))
+    y1 = max(0.0, min(float(image_height), y))
+    x2 = max(x1, min(float(image_width), x + width))
+    y2 = max(y1, min(float(image_height), y + height))
+    if x2 <= x1 or y2 <= y1:
+        raise ValueError("Bounding box must have positive area.")
+    return [x1, y1, x2 - x1, y2 - y1]
+
+
+def build_prediction_entry(
+    *,
+    image_id: int,
+    category_id: int,
+    score: float,
+    bbox: Sequence[float],
+    segmentation: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    prediction = {
+        "image_id": int(image_id),
+        "category_id": int(category_id),
+        "score": float(score),
+        "bbox": [float(value) for value in bbox],
+    }
+    if segmentation is not None:
+        prediction["segmentation"] = {
+            "size": [int(segmentation["size"][0]), int(segmentation["size"][1])],
+            "counts": segmentation["counts"],
+        }
+    return prediction
+
+
+def openrouter_response_to_coco_predictions(
+    *,
+    response_json: Mapping[str, Any],
+    image_id: int,
+    image_size_wh: Tuple[int, int],
+    cat_name_to_id: Mapping[str, int],
+    include_segmentation: bool,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    predictions: List[Dict[str, Any]] = []
+    issues: List[Dict[str, Any]] = []
+    image_width, image_height = image_size_wh
+
+    for detection in response_json.get("detections", []):
+        try:
+            label = str(detection["label"])
+            category_id = cat_name_to_id[label]
+            score = float(detection["confidence"])
+            if not 0.0 <= score <= 1.0:
+                raise ValueError("Confidence must be within [0, 1].")
+            bbox = normalized_box_to_coco_bbox(detection["box_2d"], image_size_wh)
+            segmentation = None
+            if include_segmentation:
+                raw_segmentation = detection.get("segmentation")
+                polygons = normalize_polygon_list(raw_segmentation["polygons"])
+                absolute_polygons = normalized_polygons_to_absolute(
+                    polygons,
+                    image_size_wh=image_size_wh,
+                )
+                segmentation = segmentation_to_coco_rle(
+                    absolute_polygons,
+                    image_height=image_height,
+                    image_width=image_width,
+                )
+            predictions.append(
+                build_prediction_entry(
+                    image_id=image_id,
+                    category_id=category_id,
+                    score=score,
+                    bbox=bbox,
+                    segmentation=segmentation,
+                )
+            )
+        except Exception as exc:
+            issues.append(
+                {
+                    "image_id": image_id,
+                    "label": detection.get("label"),
+                    "code": "invalid_openrouter_detection",
+                    "message": str(exc),
+                }
+            )
+    return predictions, issues
+
+
+def sam3_response_to_coco_predictions(
+    *,
+    serialized_response: Mapping[str, Any],
+    image_id: int,
+    cat_name_to_id: Mapping[str, int],
+    include_segmentation: bool,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    predictions: List[Dict[str, Any]] = []
+    issues: List[Dict[str, Any]] = []
+    image_height = int(serialized_response["orig_img_h"])
+    image_width = int(serialized_response["orig_img_w"])
+
+    for label, score, bbox, mask_counts in zip(
+        serialized_response.get("pred_labels", []),
+        serialized_response.get("pred_scores", []),
+        serialized_response.get("pred_boxes", []),
+        serialized_response.get("pred_masks", []),
+    ):
+        try:
+            label_str = str(label)
+            category_id = cat_name_to_id[label_str]
+            x, y, width, height = [float(value) for value in bbox]
+            coco_bbox = sanitize_coco_bbox(
+                [
+                    x * image_width,
+                    y * image_height,
+                    width * image_width,
+                    height * image_height,
+                ],
+                image_width=image_width,
+                image_height=image_height,
+            )
+            segmentation = None
+            if include_segmentation:
+                segmentation = segmentation_to_coco_rle(
+                    {"size": [image_height, image_width], "counts": mask_counts},
+                    image_height=image_height,
+                    image_width=image_width,
+                )
+            predictions.append(
+                build_prediction_entry(
+                    image_id=image_id,
+                    category_id=category_id,
+                    score=float(score),
+                    bbox=coco_bbox,
+                    segmentation=segmentation,
+                )
+            )
+        except Exception as exc:
+            issues.append(
+                {
+                    "image_id": image_id,
+                    "label": label,
+                    "code": "invalid_sam3_detection",
+                    "message": str(exc),
+                }
+            )
+    return predictions, issues
+
+
+def yoloe_response_to_coco_predictions(
+    *,
+    serialized_response: Mapping[str, Any],
+    image_id: int,
+    cat_name_to_id: Mapping[str, int],
+    include_segmentation: bool,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    predictions: List[Dict[str, Any]] = []
+    issues: List[Dict[str, Any]] = []
+    image_height = int(serialized_response["orig_img_h"])
+    image_width = int(serialized_response["orig_img_w"])
+
+    pred_masks = list(serialized_response.get("pred_masks", []))
+    for index, (label, score, bbox) in enumerate(
+        zip(
+            serialized_response.get("pred_labels", []),
+            serialized_response.get("pred_scores", []),
+            serialized_response.get("pred_boxes", []),
+        )
+    ):
+        try:
+            label_str = str(label)
+            category_id = cat_name_to_id[label_str]
+            x, y, width, height = [float(value) for value in bbox]
+            coco_bbox = sanitize_coco_bbox(
+                [
+                    x * image_width,
+                    y * image_height,
+                    width * image_width,
+                    height * image_height,
+                ],
+                image_width=image_width,
+                image_height=image_height,
+            )
+            segmentation = None
+            if include_segmentation:
+                raw_mask = pred_masks[index] if index < len(pred_masks) else None
+                if raw_mask is not None:
+                    segmentation = segmentation_to_coco_rle(
+                        raw_mask,
+                        image_height=image_height,
+                        image_width=image_width,
+                    )
+            predictions.append(
+                build_prediction_entry(
+                    image_id=image_id,
+                    category_id=category_id,
+                    score=float(score),
+                    bbox=coco_bbox,
+                    segmentation=segmentation,
+                )
+            )
+        except Exception as exc:
+            issues.append(
+                {
+                    "image_id": image_id,
+                    "label": label,
+                    "code": "invalid_yoloe_detection",
+                    "message": str(exc),
+                }
+            )
+    return predictions, issues
+
+
+def prepare_predictions_for_iou_type(
+    predictions: Iterable[Mapping[str, Any]],
+    *,
+    iou_type: str,
+) -> List[Dict[str, Any]]:
+    if iou_type == "bbox":
+        return [
+            {
+                "image_id": int(prediction["image_id"]),
+                "category_id": int(prediction["category_id"]),
+                "score": float(prediction["score"]),
+                "bbox": [float(value) for value in prediction["bbox"]],
+            }
+            for prediction in predictions
+        ]
+    if iou_type == "segm":
+        return [
+            {
+                "image_id": int(prediction["image_id"]),
+                "category_id": int(prediction["category_id"]),
+                "score": float(prediction["score"]),
+                "bbox": [float(value) for value in prediction["bbox"]],
+                "segmentation": prediction["segmentation"],
+            }
+            for prediction in predictions
+            if prediction.get("segmentation") is not None
+        ]
+    raise ValueError(f"Unsupported IoU type: {iou_type}")
+
+
+def build_empty_coco_results(coco_gt: COCO) -> COCO:
+    coco_dt = COCO()
+    coco_dt.dataset = {
+        "images": copy.deepcopy(coco_gt.dataset.get("images", [])),
+        "categories": copy.deepcopy(coco_gt.dataset.get("categories", [])),
+        "annotations": [],
+    }
+    coco_dt.createIndex()
+    return coco_dt
+
+
+def load_coco_results_safe(coco_gt: COCO, predictions: Sequence[Mapping[str, Any]]) -> COCO:
+    if not predictions:
+        return build_empty_coco_results(coco_gt)
+    coco_gt.dataset.setdefault("info", {})
+    coco_gt.dataset.setdefault("licenses", [])
+    with contextlib.redirect_stdout(io.StringIO()):
+        return coco_gt.loadRes(list(predictions))
+
+
+def coco_eval_metric_value(stats: Sequence[float], metric_name: str) -> Optional[float]:
+    metric_index = COCO_STAT_INDEX[metric_name]
+    if metric_index >= len(stats):
+        return None
+    value = float(stats[metric_index])
+    if value < 0:
+        return None
+    return value
+
+
+def extract_coco_metrics(coco_eval: COCOeval) -> Dict[str, Optional[float]]:
+    return {
+        metric_name: coco_eval_metric_value(coco_eval.stats, metric_name)
+        for metric_name in COCO_STAT_INDEX
+    }
+
+
+def run_coco_eval(
+    *,
+    coco_gt: COCO,
+    predictions: Sequence[Mapping[str, Any]],
+    iou_type: str,
+    image_ids: Sequence[int],
+    cat_ids: Optional[Sequence[int]] = None,
+) -> Dict[str, Any]:
+    coco_dt = load_coco_results_safe(coco_gt, predictions)
+    coco_eval = COCOeval(coco_gt, coco_dt, iouType=iou_type)
+    coco_eval.params.imgIds = [int(image_id) for image_id in image_ids]
+    if cat_ids is not None:
+        coco_eval.params.catIds = [int(cat_id) for cat_id in cat_ids]
+    with contextlib.redirect_stdout(io.StringIO()):
+        coco_eval.evaluate()
+        coco_eval.accumulate()
+        coco_eval.summarize()
+    return {
+        "coco_eval": coco_eval,
+        "metrics": extract_coco_metrics(coco_eval),
+    }
+
+
+def validate_prediction_payload(
+    *,
+    payload: Any,
+    dataset: CocoDataset,
+    selected_image_ids: Sequence[int],
+) -> Tuple[List[Dict[str, Any]], Dict[int, List[Dict[str, Any]]]]:
+    if isinstance(payload, Mapping):
+        if "predictions" in payload:
+            raw_predictions = payload["predictions"]
+        elif "annotations" in payload:
+            raw_predictions = payload["annotations"]
+        else:
+            raise ValueError("Predictions JSON must be a list or contain a 'predictions' key.")
+    else:
+        raw_predictions = payload
+    if not isinstance(raw_predictions, list):
+        raise ValueError("Predictions payload must be a list of detection dicts.")
+
+    selected_image_id_set = {int(image_id) for image_id in selected_image_ids}
+    category_ids = set(dataset.cat_id_to_name)
+    validated: List[Dict[str, Any]] = []
+    issues_by_image: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+
+    for raw_prediction in raw_predictions:
+        image_id_value = raw_prediction.get("image_id")
+        try:
+            image_id = int(image_id_value)
+        except Exception:
+            image_id = -1
+        issue_target = image_id
+        try:
+            if image_id not in dataset.images_by_id:
+                raise ValueError(f"Unknown image_id: {image_id_value}")
+            if image_id not in selected_image_id_set:
+                continue
+
+            category_id = int(raw_prediction["category_id"])
+            if category_id not in category_ids:
+                raise ValueError(f"Unknown category_id: {category_id}")
+
+            image_record = dataset.images_by_id[image_id]
+            image_width = int(image_record["width"])
+            image_height = int(image_record["height"])
+            bbox = sanitize_coco_bbox(
+                raw_prediction["bbox"],
+                image_width=image_width,
+                image_height=image_height,
+            )
+            score = float(raw_prediction["score"])
+            if not 0.0 <= score <= 1.0:
+                raise ValueError("Prediction score must be within [0, 1].")
+
+            segmentation = None
+            if raw_prediction.get("segmentation") is not None:
+                segmentation = segmentation_to_coco_rle(
+                    raw_prediction["segmentation"],
+                    image_height=image_height,
+                    image_width=image_width,
+                )
+            validated.append(
+                build_prediction_entry(
+                    image_id=image_id,
+                    category_id=category_id,
+                    score=score,
+                    bbox=bbox,
+                    segmentation=segmentation,
+                )
+            )
+        except Exception as exc:
+            issues_by_image[issue_target].append(
+                {
+                    "image_id": image_id_value,
+                    "code": "invalid_prediction",
+                    "message": str(exc),
+                }
+            )
+    return validated, dict(issues_by_image)
+
+
+def build_ap_wandb_tables(
+    per_image_df: pd.DataFrame,
+    per_class_df: pd.DataFrame,
+) -> Dict[str, wandb.Table]:
+    return {
+        "tables/per_image_ap_summary": dataframe_to_wandb_table(per_image_df),
+        "tables/per_class_ap": dataframe_to_wandb_table(per_class_df),
+    }
+
+
+def build_per_class_metrics(
+    *,
+    coco_gt: COCO,
+    dataset: CocoDataset,
+    image_ids: Sequence[int],
+    category_ids: Sequence[int],
+    all_predictions: Sequence[Mapping[str, Any]],
+    requested_iou_types: Sequence[str],
+) -> pd.DataFrame:
+    gt_counts = gt_instance_counts_for_categories(dataset, image_ids)
+    rows: List[Dict[str, Any]] = []
+
+    for category_id in category_ids:
+        row: Dict[str, Any] = {
+            "category_id": int(category_id),
+            "category_name": dataset.cat_id_to_name.get(int(category_id), str(category_id)),
+            "num_gt_instances": int(gt_counts.get(int(category_id), 0)),
+            "bbox_AP50": None,
+            "bbox_AP": None,
+            "segm_AP50": None,
+            "segm_AP": None,
+        }
+        if row["num_gt_instances"] > 0:
+            for iou_type in requested_iou_types:
+                predictions = prepare_predictions_for_iou_type(all_predictions, iou_type=iou_type)
+                eval_result = run_coco_eval(
+                    coco_gt=coco_gt,
+                    predictions=predictions,
+                    iou_type=iou_type,
+                    image_ids=image_ids,
+                    cat_ids=[int(category_id)],
+                )
+                metrics = eval_result["metrics"]
+                row[f"{iou_type}_AP50"] = metrics["AP50"]
+                row[f"{iou_type}_AP"] = metrics["AP"]
+        rows.append(row)
+
+    dataframe = pd.DataFrame(
+        rows,
+        columns=[
+            "category_id",
+            "category_name",
+            "num_gt_instances",
+            "bbox_AP50",
+            "bbox_AP",
+            "segm_AP50",
+            "segm_AP",
+        ],
+    )
+    if not dataframe.empty:
+        dataframe = dataframe.sort_values(["category_name", "category_id"])
+    return dataframe
+
+
+def build_run_payload(
+    *,
+    dataset: CocoDataset,
+    provider: str,
+    model_name: str,
+    run_dir: Path,
+    command_mode: str,
+    classes_mode: str,
+    image_ids: Sequence[int],
+    category_ids: Sequence[int],
+    requested_iou_types: Sequence[str],
+    conf_threshold: Optional[float],
+    reasoning_effort_requested: Optional[str],
+    reasoning_effort_used: Optional[str],
+    predictions_json: Optional[Union[Path, str]],
+    summary_metrics: Mapping[str, Any],
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "run_dir": str(run_dir),
+        "mode": command_mode,
+        "provider": provider,
+        "model_name": model_name,
+        "prediction_source": "file" if predictions_json is not None else "live",
+        "predictions_json": str(Path(predictions_json).expanduser().resolve())
+        if predictions_json is not None
+        else None,
+        "coco_json": str(dataset.coco_json_path),
+        "dataset_name": dataset_name_from_coco(dataset),
+        "num_images": len(image_ids),
+        "num_categories": len(category_ids),
+        "iou_type": list(requested_iou_types),
+        "classes_mode": normalize_classes_mode(classes_mode),
+        "image_ids": [int(image_id) for image_id in image_ids],
+        "category_ids": [int(category_id) for category_id in category_ids],
+        "conf_threshold": conf_threshold,
+        "reasoning_effort_requested": reasoning_effort_requested,
+        "reasoning_effort_used": reasoning_effort_used,
+    }
+    if sam3_checkpoint is not None:
+        payload["sam3_checkpoint"] = str(Path(sam3_checkpoint).expanduser().resolve())
+    payload.update(summary_metrics)
+    return payload
+
+
+def create_ap_wandb_run(
+    *,
+    dataset: CocoDataset,
+    provider: str,
+    model_name: str,
+    output_root: Union[Path, str],
+    run_dir: Path,
+    command_mode: str,
+    classes_mode: str,
+    conf_threshold: Optional[float],
+    max_images: Optional[int],
+    image_name: Optional[str],
+    requested_iou_types: Sequence[str],
+    predictions_json: Optional[Union[Path, str]],
+    reasoning_effort_used: Optional[str],
+    sam3_checkpoint: Optional[Union[Path, str]],
+) -> Any:
+    wandb_run = create_wandb_run(
+        command_mode=command_mode,
+        dataset=dataset,
+        model_name=model_name,
+        provider=provider,
+        classes_mode=classes_mode,
+        conf_threshold=conf_threshold,
+        output_root=output_root,
+        run_dir=run_dir,
+        max_images=max_images,
+        image_name=image_name,
+        reasoning_effort_used=reasoning_effort_used,
+        sam3_checkpoint=sam3_checkpoint,
+        project_env_var="WANDB_COCO_AP_PROJECT",
+        default_project=DEFAULT_AP_WANDB_PROJECT,
+    )
+    wandb_run.config.update(
+        {
+            "iou_type": list(requested_iou_types),
+            "predictions_json": str(Path(predictions_json).expanduser().resolve())
+            if predictions_json is not None
+            else None,
+        },
+        allow_val_change=True,
+    )
+    return wandb_run
+
+
+def collect_live_predictions_for_image(
+    *,
+    dataset: CocoDataset,
+    image_record: Mapping[str, Any],
+    provider: str,
+    model_name: str,
+    classes_mode: str,
+    requested_iou_types: Sequence[str],
+    reasoning_effort: Optional[str],
+    client: Optional[OpenAI],
+    sam3_runtime: Optional[Sam3Runtime],
+    yoloe_runtime: Optional[YoloeRuntime],
+) -> Dict[str, Any]:
+    image_id = int(image_record["id"])
+    pil_image, image_path = dataset.load_pil_image(image_record)
+    classes_for_prompt, _ = dataset.select_classes_for_image(image_id, classes_mode)
+    cat_name_to_id = category_name_to_id_map(dataset)
+    include_segmentation = "segm" in requested_iou_types
+
+    if provider == "openrouter":
+        inference = run_openrouter_ap_inference_on_image(
+            pil_image=pil_image,
+            classes=classes_for_prompt,
+            model_name=model_name,
+            include_segmentation=include_segmentation,
+            reasoning_effort=reasoning_effort or DEFAULT_REASONING_EFFORT,
+            client=client,
+        )
+        predictions, issues = openrouter_response_to_coco_predictions(
+            response_json=inference["response_json"],
+            image_id=image_id,
+            image_size_wh=inference["input_image_size_wh"],
+            cat_name_to_id=cat_name_to_id,
+            include_segmentation=include_segmentation,
+        )
+        return {
+            "image_path": str(image_path),
+            "classes_for_prompt": classes_for_prompt,
+            "predictions": predictions,
+            "issues": issues,
+            "response_text": inference["response_text"],
+            "response_json": inference["response_json"],
+            "input_wh": inference["input_image_size_wh"],
+        }
+
+    if provider == "sam3":
+        from sam3_inference import run_sam3_multiclass_inference
+
+        if sam3_runtime is None:
+            raise RuntimeError("SAM3 runtime is not initialized.")
+        inference = run_sam3_multiclass_inference(
+            image_path=image_path,
+            class_names=classes_for_prompt,
+            runtime=sam3_runtime,
+        )
+        predictions, issues = sam3_response_to_coco_predictions(
+            serialized_response=inference["serialized_response"],
+            image_id=image_id,
+            cat_name_to_id=cat_name_to_id,
+            include_segmentation=include_segmentation,
+        )
+        return {
+            "image_path": str(image_path),
+            "classes_for_prompt": classes_for_prompt,
+            "predictions": predictions,
+            "issues": issues,
+            "response_text": json.dumps(inference["serialized_response"], ensure_ascii=False),
+            "response_json": inference["serialized_response"],
+            "input_wh": inference["input_image_size_wh"],
+        }
+
+    from yoloe_inference import run_yoloe_inference
+
+    if yoloe_runtime is None:
+        raise RuntimeError("YOLOE runtime is not initialized.")
+    inference = run_yoloe_inference(
+        image_path=image_path,
+        class_names=classes_for_prompt,
+        runtime=yoloe_runtime,
+    )
+    predictions, issues = yoloe_response_to_coco_predictions(
+        serialized_response=inference["serialized_response"],
+        image_id=image_id,
+        cat_name_to_id=cat_name_to_id,
+        include_segmentation=include_segmentation,
+    )
+    return {
+        "image_path": str(image_path),
+        "classes_for_prompt": classes_for_prompt,
+        "predictions": predictions,
+        "issues": issues,
+        "response_text": json.dumps(inference["serialized_response"], ensure_ascii=False),
+        "response_json": inference["serialized_response"],
+        "input_wh": inference["input_image_size_wh"],
+    }
+
+
+def run_ap_evaluation(
+    *,
+    dataset: CocoDataset,
+    model_name: str,
+    output_root: Union[Path, str],
+    provider: str,
+    requested_iou_types: Sequence[str],
+    command_mode: str,
+    classes_mode: str = DEFAULT_CLASSES_MODE,
+    run_name: Optional[str] = None,
+    conf_threshold: Optional[float] = None,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
+    predictions_json: Optional[Union[Path, str]] = None,
+    max_images: Optional[int] = None,
+    image_name: Optional[str] = None,
+    image_id: Optional[int] = None,
+    client: Optional[OpenAI] = None,
+    sam3_runtime: Optional[Sam3Runtime] = None,
+    yoloe_runtime: Optional[YoloeRuntime] = None,
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    normalized_provider = normalize_provider(provider)
+    normalized_iou_types = normalize_iou_types(requested_iou_types)
+    normalized_classes_mode = normalize_classes_mode(classes_mode)
+    requested_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+    effective_reasoning_effort = resolve_effective_reasoning_effort(
+        normalized_provider,
+        requested_reasoning_effort,
+    )
+
+    if image_name is not None or image_id is not None:
+        image_record = dataset.get_image_record(image_id=image_id, file_name=image_name)
+        selected_images = [image_record]
+    else:
+        selected_images = dataset.iter_images(max_images=max_images)
+
+    selected_image_ids = [int(image["id"]) for image in selected_images]
+    category_ids = selected_category_ids(dataset, selected_image_ids)
+    run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
+    details_path = run_dir / "per_image_details.jsonl"
+    summary_csv_path = run_dir / "per_image_summary.csv"
+    predictions_path = run_dir / "predictions.json"
+    summary_path = run_dir / "summary.json"
+    per_class_path = run_dir / "per_class_ap.csv"
+    run_json_path = run_dir / "run.json"
+
+    wandb_run = create_ap_wandb_run(
+        dataset=dataset,
+        provider=normalized_provider,
+        model_name=model_name,
+        output_root=output_root,
+        run_dir=run_dir,
+        command_mode=command_mode,
+        classes_mode=normalized_classes_mode,
+        conf_threshold=conf_threshold,
+        max_images=max_images,
+        image_name=image_name,
+        requested_iou_types=normalized_iou_types,
+        predictions_json=predictions_json,
+        reasoning_effort_used=effective_reasoning_effort,
+        sam3_checkpoint=sam3_checkpoint,
+    )
+
+    all_predictions: List[Dict[str, Any]] = []
+    per_image_rows: List[Dict[str, Any]] = []
+    coco_gt = COCO(str(dataset.coco_json_path))
+
+    try:
+        if predictions_json is not None:
+            predictions_path_input = Path(predictions_json).expanduser().resolve()
+            with predictions_path_input.open("r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            all_predictions, issues_by_image = validate_prediction_payload(
+                payload=payload,
+                dataset=dataset,
+                selected_image_ids=selected_image_ids,
+            )
+            predictions_by_image: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+            for prediction in all_predictions:
+                predictions_by_image[int(prediction["image_id"])].append(prediction)
+
+            for image_record in selected_images:
+                current_image_id = int(image_record["id"])
+                current_predictions = predictions_by_image.get(current_image_id, [])
+                issues = issues_by_image.get(current_image_id, [])
+                row = {
+                    "image_id": current_image_id,
+                    "file_name": image_record.get("file_name"),
+                    "status": "ok",
+                    "num_predictions": len(current_predictions),
+                    "num_segm_predictions": sum(
+                        1 for prediction in current_predictions if prediction.get("segmentation") is not None
+                    ),
+                    "num_issues": len(issues),
+                    "prediction_source": "file",
+                }
+                per_image_rows.append(row)
+                append_jsonl(
+                    details_path,
+                    {
+                        **row,
+                        "issues": issues,
+                    },
+                )
+        else:
+            iterator: Iterable[Mapping[str, Any]]
+            if len(selected_images) == 1:
+                iterator = selected_images
+            else:
+                iterator = tqdm(selected_images, desc="Evaluating AP images")
+
+            for step_index, image_record in enumerate(iterator, start=1):
+                current_image_id = int(image_record["id"])
+                try:
+                    image_result = collect_live_predictions_for_image(
+                        dataset=dataset,
+                        image_record=image_record,
+                        provider=normalized_provider,
+                        model_name=model_name,
+                        classes_mode=normalized_classes_mode,
+                        requested_iou_types=normalized_iou_types,
+                        reasoning_effort=requested_reasoning_effort,
+                        client=client,
+                        sam3_runtime=sam3_runtime,
+                        yoloe_runtime=yoloe_runtime,
+                    )
+                    current_predictions = image_result["predictions"]
+                    all_predictions.extend(current_predictions)
+                    row = {
+                        "image_id": current_image_id,
+                        "file_name": image_record.get("file_name"),
+                        "status": "ok",
+                        "num_predictions": len(current_predictions),
+                        "num_segm_predictions": sum(
+                            1 for prediction in current_predictions if prediction.get("segmentation") is not None
+                        ),
+                        "num_issues": len(image_result["issues"]),
+                        "prediction_source": "live",
+                    }
+                    per_image_rows.append(row)
+                    append_jsonl(
+                        details_path,
+                        {
+                            **row,
+                            "img_path": image_result["image_path"],
+                            "classes_for_prompt": list(image_result["classes_for_prompt"]),
+                            "issues": image_result["issues"],
+                            "response_text": image_result["response_text"],
+                            "response_json": image_result["response_json"],
+                            "input_wh": image_result["input_wh"],
+                        },
+                    )
+                    log_wandb_metrics(
+                        wandb_run,
+                        {
+                            "images_processed": step_index,
+                            "num_predictions": row["num_predictions"],
+                            "num_segm_predictions": row["num_segm_predictions"],
+                        },
+                        prefix="per_image",
+                        step=step_index,
+                    )
+                except FileNotFoundError as exc:
+                    row = {
+                        "image_id": current_image_id,
+                        "file_name": image_record.get("file_name"),
+                        "status": "missing_file",
+                        "num_predictions": 0,
+                        "num_segm_predictions": 0,
+                        "num_issues": 1,
+                        "prediction_source": "live",
+                        "error": str(exc),
+                    }
+                    per_image_rows.append(row)
+                    append_jsonl(details_path, row)
+                except Exception as exc:
+                    if len(selected_images) == 1:
+                        raise
+                    row = {
+                        "image_id": current_image_id,
+                        "file_name": image_record.get("file_name"),
+                        "status": "error",
+                        "num_predictions": 0,
+                        "num_segm_predictions": 0,
+                        "num_issues": 1,
+                        "prediction_source": "live",
+                        "error": repr(exc),
+                    }
+                    per_image_rows.append(row)
+                    append_jsonl(details_path, row)
+
+        per_image_df = pd.DataFrame(per_image_rows)
+        if not per_image_df.empty:
+            per_image_df = per_image_df.sort_values("image_id")
+        per_image_df.to_csv(summary_csv_path, index=False)
+
+        write_json(predictions_path, all_predictions)
+
+        summary_payload: Dict[str, Any] = {
+            "dataset_name": dataset_name_from_coco(dataset),
+            "num_images": len(selected_image_ids),
+            "num_categories": len(category_ids),
+            "iou_type": list(normalized_iou_types),
+        }
+        for iou_type in VALID_IOU_TYPES:
+            if iou_type in normalized_iou_types:
+                predictions = prepare_predictions_for_iou_type(all_predictions, iou_type=iou_type)
+                summary_payload[iou_type] = run_coco_eval(
+                    coco_gt=coco_gt,
+                    predictions=predictions,
+                    iou_type=iou_type,
+                    image_ids=selected_image_ids,
+                )["metrics"]
+            else:
+                summary_payload[iou_type] = None
+
+        per_class_df = build_per_class_metrics(
+            coco_gt=coco_gt,
+            dataset=dataset,
+            image_ids=selected_image_ids,
+            category_ids=category_ids,
+            all_predictions=all_predictions,
+            requested_iou_types=normalized_iou_types,
+        )
+        per_class_df.to_csv(per_class_path, index=False)
+        write_json(summary_path, summary_payload)
+
+        run_payload = build_run_payload(
+            dataset=dataset,
+            provider=normalized_provider,
+            model_name=model_name,
+            run_dir=run_dir,
+            command_mode=command_mode,
+            classes_mode=normalized_classes_mode,
+            image_ids=selected_image_ids,
+            category_ids=category_ids,
+            requested_iou_types=normalized_iou_types,
+            conf_threshold=conf_threshold,
+            reasoning_effort_requested=requested_reasoning_effort,
+            reasoning_effort_used=effective_reasoning_effort,
+            predictions_json=predictions_json,
+            summary_metrics=summary_payload,
+            sam3_checkpoint=sam3_checkpoint,
+        )
+        write_json(run_json_path, run_payload)
+
+        update_wandb_summary(
+            wandb_run,
+            {
+                "status": "ok",
+                "dataset_name": summary_payload["dataset_name"],
+                "num_images": summary_payload["num_images"],
+                "num_categories": summary_payload["num_categories"],
+            },
+        )
+        for iou_type in normalized_iou_types:
+            if summary_payload.get(iou_type):
+                log_wandb_metrics(wandb_run, summary_payload[iou_type], prefix=iou_type)
+                update_wandb_summary(wandb_run, summary_payload[iou_type], prefix=iou_type)
+
+        for table_name, table in build_ap_wandb_tables(per_image_df, per_class_df).items():
+            wandb_run.log({table_name: table})
+
+        log_wandb_output_artifact(
+            wandb_run,
+            run_dir=run_dir,
+            artifact_name=f"{run_dir.name}-outputs",
+            include_paths=(
+                run_json_path,
+                summary_path,
+                predictions_path,
+                per_class_path,
+                details_path,
+                summary_csv_path,
+            ),
+        )
+
+        return {
+            "provider": normalized_provider,
+            "model_name": model_name,
+            "run_dir": str(run_dir),
+            "summary": summary_payload,
+            "per_class_df": per_class_df,
+            "per_image_df": per_image_df,
+        }
+    except Exception:
+        update_wandb_summary(wandb_run, {"status": "failed"})
+        raise
+    finally:
+        wandb_run.finish()
+
+
+def eval_one_image_ap(
+    *,
+    dataset: CocoDataset,
+    model_name: str,
+    output_root: Union[Path, str],
+    image_name: Optional[str] = None,
+    image_id: Optional[int] = None,
+    classes_mode: str = DEFAULT_CLASSES_MODE,
+    run_name: Optional[str] = None,
+    conf_threshold: Optional[float] = None,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
+    provider: str = "openrouter",
+    requested_iou_types: Sequence[str] = VALID_IOU_TYPES,
+    predictions_json: Optional[Union[Path, str]] = None,
+    client: Optional[OpenAI] = None,
+    sam3_runtime: Optional[Sam3Runtime] = None,
+    yoloe_runtime: Optional[YoloeRuntime] = None,
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    return run_ap_evaluation(
+        dataset=dataset,
+        model_name=model_name,
+        output_root=output_root,
+        provider=provider,
+        requested_iou_types=requested_iou_types,
+        command_mode="ap-eval-one",
+        classes_mode=classes_mode,
+        run_name=run_name,
+        conf_threshold=conf_threshold,
+        reasoning_effort=reasoning_effort,
+        predictions_json=predictions_json,
+        image_name=image_name,
+        image_id=image_id,
+        client=client,
+        sam3_runtime=sam3_runtime,
+        yoloe_runtime=yoloe_runtime,
+        sam3_checkpoint=sam3_checkpoint,
+    )
+
+
+def eval_all_images_ap(
+    *,
+    dataset: CocoDataset,
+    model_name: str,
+    output_root: Union[Path, str],
+    classes_mode: str = DEFAULT_CLASSES_MODE,
+    run_name: Optional[str] = None,
+    max_images: Optional[int] = None,
+    conf_threshold: Optional[float] = None,
+    reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
+    provider: str = "openrouter",
+    requested_iou_types: Sequence[str] = VALID_IOU_TYPES,
+    predictions_json: Optional[Union[Path, str]] = None,
+    client: Optional[OpenAI] = None,
+    sam3_runtime: Optional[Sam3Runtime] = None,
+    yoloe_runtime: Optional[YoloeRuntime] = None,
+    sam3_checkpoint: Optional[Union[Path, str]] = None,
+) -> Dict[str, Any]:
+    return run_ap_evaluation(
+        dataset=dataset,
+        model_name=model_name,
+        output_root=output_root,
+        provider=provider,
+        requested_iou_types=requested_iou_types,
+        command_mode="ap-eval-all",
+        classes_mode=classes_mode,
+        run_name=run_name,
+        max_images=max_images,
+        conf_threshold=conf_threshold,
+        reasoning_effort=reasoning_effort,
+        predictions_json=predictions_json,
+        client=client,
+        sam3_runtime=sam3_runtime,
+        yoloe_runtime=yoloe_runtime,
+        sam3_checkpoint=sam3_checkpoint,
+    )

@@ -77,6 +77,40 @@ def normalize_xyxy_box(
     }
 
 
+def normalize_xywh_box(
+    xyxy: Sequence[float],
+    image_size_wh: tuple[int, int],
+) -> list[float]:
+    width, height = image_size_wh
+    if width <= 0 or height <= 0:
+        raise ValueError(f"Invalid image size: {image_size_wh}")
+    x1 = max(0.0, min(float(xyxy[0]), float(width)))
+    y1 = max(0.0, min(float(xyxy[1]), float(height)))
+    x2 = max(x1, min(float(xyxy[2]), float(width)))
+    y2 = max(y1, min(float(xyxy[3]), float(height)))
+    return [
+        x1 / width,
+        y1 / height,
+        (x2 - x1) / width,
+        (y2 - y1) / height,
+    ]
+
+
+def encode_binary_mask(mask: Any) -> dict[str, Any]:
+    import numpy as np
+    import pycocotools.mask as mask_utils
+
+    mask_array = np.asfortranarray(np.asarray(mask, dtype=np.uint8))
+    rle = mask_utils.encode(mask_array)
+    counts = rle["counts"]
+    if isinstance(counts, bytes):
+        counts = counts.decode("utf-8")
+    return {
+        "size": [int(rle["size"][0]), int(rle["size"][1])],
+        "counts": counts,
+    }
+
+
 def lookup_label(
     names: Any,
     class_id: int,
@@ -99,11 +133,23 @@ def serialize_yoloe_result(
     class_names: Sequence[str],
     image_size_wh: tuple[int, int],
 ) -> dict[str, Any]:
+    orig_width, orig_height = image_size_wh
     boxes = getattr(result, "boxes", None)
     names = getattr(result, "names", None)
+    masks = getattr(result, "masks", None)
     detections = []
+    pred_boxes = []
+    pred_scores = []
+    pred_labels = []
+    pred_masks = []
     if boxes is None or getattr(boxes, "xyxy", None) is None:
         return {
+            "orig_img_h": orig_height,
+            "orig_img_w": orig_width,
+            "pred_boxes": pred_boxes,
+            "pred_scores": pred_scores,
+            "pred_labels": pred_labels,
+            "pred_masks": pred_masks,
             "detections": detections,
             "class_names": list(class_names),
         }
@@ -111,22 +157,42 @@ def serialize_yoloe_result(
     xyxy_values = boxes.xyxy.detach().cpu().tolist()
     confidence_values = boxes.conf.detach().cpu().tolist()
     class_id_values = boxes.cls.detach().cpu().tolist()
+    mask_values = None
+    if masks is not None and getattr(masks, "data", None) is not None:
+        mask_values = masks.data.detach().cpu().numpy()
 
-    for xyxy, confidence, class_id in zip(
-        xyxy_values,
-        confidence_values,
-        class_id_values,
+    for index, (xyxy, confidence, class_id) in enumerate(
+        zip(
+            xyxy_values,
+            confidence_values,
+            class_id_values,
+        )
     ):
         resolved_class_id = int(class_id)
+        resolved_label = lookup_label(names, resolved_class_id, class_names)
         detections.append(
             {
-                "label": lookup_label(names, resolved_class_id, class_names),
+                "label": resolved_label,
                 "confidence": float(confidence),
                 "box_2d": normalize_xyxy_box(xyxy, image_size_wh),
             }
         )
+        pred_boxes.append(normalize_xywh_box(xyxy, image_size_wh))
+        pred_scores.append(float(confidence))
+        pred_labels.append(resolved_label)
+
+        mask_rle = None
+        if mask_values is not None and index < len(mask_values):
+            mask_rle = encode_binary_mask(mask_values[index] > 0.5)
+        pred_masks.append(mask_rle)
 
     return {
+        "orig_img_h": orig_height,
+        "orig_img_w": orig_width,
+        "pred_boxes": pred_boxes,
+        "pred_scores": pred_scores,
+        "pred_labels": pred_labels,
+        "pred_masks": pred_masks,
         "detections": detections,
         "class_names": list(class_names),
     }

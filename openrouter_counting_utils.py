@@ -5,6 +5,7 @@ import io
 import json
 import math
 import os
+from typing import TYPE_CHECKING
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -17,8 +18,9 @@ from openai import OpenAI
 from PIL import Image
 from tqdm import tqdm
 
-from sam3_inference import Sam3Runtime, load_sam3_runtime, run_sam3_multiclass_inference
-from yoloe_inference import YoloeRuntime, load_yoloe_runtime, run_yoloe_inference
+if TYPE_CHECKING:
+    from sam3_inference import Sam3Runtime
+    from yoloe_inference import YoloeRuntime
 
 SYNCED_DATASET_ROOT = Path(
     ""
@@ -31,7 +33,7 @@ VALID_CLASSES_MODES = ("present_only", "all")
 VALID_PROVIDERS = ("openrouter", "sam3", "yoloe")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
 DEFAULT_REASONING_EFFORT = "low"
-DEFAULT_WANDB_PROJECT = "openrouter-counting-eval"
+DEFAULT_COUNTING_WANDB_PROJECT = "long-tail-open-vocabulary-counting"
 WANDB_REQUIRED_ENV_VARS = ("WANDB_API_KEY",)
 
 
@@ -358,6 +360,8 @@ def initialize_provider_resources(
         return resources
 
     if normalized_provider == "sam3":
+        from sam3_inference import load_sam3_runtime
+
         resources["sam3_runtime"] = load_sam3_runtime(
             checkpoint_path=str(Path(sam3_checkpoint).expanduser().resolve())
             if sam3_checkpoint is not None
@@ -365,6 +369,8 @@ def initialize_provider_resources(
             threshold=conf_threshold if conf_threshold is not None else 0.5,
         )
         return resources
+
+    from yoloe_inference import load_yoloe_runtime
 
     resources["yoloe_runtime"] = load_yoloe_runtime(
         model_name=model_name,
@@ -379,6 +385,8 @@ def run_yoloe_inference_on_image(
     yoloe_runtime: YoloeRuntime,
     conf_threshold: Optional[float] = None,
 ) -> Dict[str, Any]:
+    from yoloe_inference import run_yoloe_inference
+
     inference = run_yoloe_inference(
         image_path=image_path,
         class_names=classes,
@@ -401,6 +409,8 @@ def run_sam3_inference_on_image(
     sam3_runtime: Sam3Runtime,
     conf_threshold: Optional[float] = None,
 ) -> Dict[str, Any]:
+    from sam3_inference import run_sam3_multiclass_inference
+
     inference = run_sam3_multiclass_inference(
         image_path=image_path,
         class_names=classes,
@@ -853,6 +863,8 @@ def create_wandb_run(
     image_name: Optional[str] = None,
     reasoning_effort_used: Optional[str] = None,
     sam3_checkpoint: Optional[Union[Path, str]] = None,
+    project_env_var: str = "WANDB_COUNTING_PROJECT",
+    default_project: str = DEFAULT_COUNTING_WANDB_PROJECT,
 ) -> Any:
     require_wandb_api_key()
     wandb.login(key=require_wandb_api_key(), relogin=True)
@@ -860,7 +872,7 @@ def create_wandb_run(
     group = os.environ.get("WANDB_RUN_GROUP", "").strip() or None
     tags = [normalize_provider(provider), normalize_classes_mode(classes_mode), command_mode]
     return wandb.init(
-        project=os.environ.get("WANDB_PROJECT", DEFAULT_WANDB_PROJECT).strip() or DEFAULT_WANDB_PROJECT,
+        project=os.environ.get(project_env_var, default_project).strip() or default_project,
         entity=entity,
         group=group,
         job_type=command_mode,

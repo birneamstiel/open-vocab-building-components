@@ -8,6 +8,7 @@ dependencies = [
     "openai>=1.40.0",
     "pandas>=2.0.0",
     "pillow>=10.0.0",
+    "pycocotools>=2.0.0",
     "supervision>=0.24.0",
     "torch==2.7.0",
     "torchaudio>=2.7.0",
