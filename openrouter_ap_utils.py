@@ -47,7 +47,6 @@ if TYPE_CHECKING:
 VALID_IOU_TYPES = ("bbox", "segm")
 VALID_IOU_TYPE_ARGS = ("bbox", "segm", "both")
 DEFAULT_AP_WANDB_PROJECT = "long-tail-open-vocabulary-coco-ap"
-DEFAULT_CLASSES_MODE = "all"
 COCO_STAT_INDEX = {
     "AP": 0,
     "AP50": 1,
@@ -1001,13 +1000,31 @@ def create_ap_wandb_run(
     return wandb_run
 
 
+def build_empty_ap_live_result(
+    *,
+    image_path: Path,
+    classes_for_prompt: Sequence[str],
+    input_wh: Tuple[int, int],
+) -> Dict[str, Any]:
+    response_json = {"detections": []}
+    return {
+        "image_path": str(image_path),
+        "classes_for_prompt": list(classes_for_prompt),
+        "predictions": [],
+        "issues": [],
+        "response_text": json.dumps(response_json, ensure_ascii=False),
+        "response_json": response_json,
+        "input_wh": input_wh,
+    }
+
+
 def collect_live_predictions_for_image(
     *,
     dataset: CocoDataset,
     image_record: Mapping[str, Any],
     provider: str,
     model_name: str,
-    classes_mode: str,
+    classes_for_prompt: Sequence[str],
     requested_iou_types: Sequence[str],
     reasoning_effort: Optional[str],
     client: Optional[OpenAI],
@@ -1016,9 +1033,15 @@ def collect_live_predictions_for_image(
 ) -> Dict[str, Any]:
     image_id = int(image_record["id"])
     pil_image, image_path = dataset.load_pil_image(image_record)
-    classes_for_prompt, _ = dataset.select_classes_for_image(image_id, classes_mode)
     cat_name_to_id = category_name_to_id_map(dataset)
     include_segmentation = "segm" in requested_iou_types
+
+    if not classes_for_prompt:
+        return build_empty_ap_live_result(
+            image_path=image_path,
+            classes_for_prompt=classes_for_prompt,
+            input_wh=pil_image.size,
+        )
 
     if provider == "openrouter":
         inference = run_openrouter_ap_inference_on_image(
@@ -1106,7 +1129,7 @@ def run_ap_evaluation(
     provider: str,
     requested_iou_types: Sequence[str],
     command_mode: str,
-    classes_mode: str = DEFAULT_CLASSES_MODE,
+    classes_mode: str,
     run_name: Optional[str] = None,
     conf_threshold: Optional[float] = None,
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
@@ -1135,6 +1158,11 @@ def run_ap_evaluation(
         selected_images = dataset.iter_images(max_images=max_images)
 
     selected_image_ids = [int(image["id"]) for image in selected_images]
+    evaluated_classes = (
+        dataset.classes_present_in_images(selected_image_ids)
+        if normalized_classes_mode == "evaluated_images"
+        else None
+    )
     category_ids = selected_category_ids(dataset, selected_image_ids)
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     details_path = run_dir / "per_image_details.jsonl"
@@ -1232,12 +1260,17 @@ def run_ap_evaluation(
             for step_index, image_record in enumerate(iterator, start=1):
                 current_image_id = int(image_record["id"])
                 try:
+                    classes_for_prompt, _ = dataset.select_classes_for_image(
+                        current_image_id,
+                        normalized_classes_mode,
+                        evaluated_classes=evaluated_classes,
+                    )
                     image_result = collect_live_predictions_for_image(
                         dataset=dataset,
                         image_record=image_record,
                         provider=normalized_provider,
                         model_name=model_name,
-                        classes_mode=normalized_classes_mode,
+                        classes_for_prompt=classes_for_prompt,
                         requested_iou_types=normalized_iou_types,
                         reasoning_effort=requested_reasoning_effort,
                         client=client,
@@ -1439,7 +1472,7 @@ def eval_one_image_ap(
     output_root: Union[Path, str],
     image_name: Optional[str] = None,
     image_id: Optional[int] = None,
-    classes_mode: str = DEFAULT_CLASSES_MODE,
+    classes_mode: str,
     run_name: Optional[str] = None,
     conf_threshold: Optional[float] = None,
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
@@ -1477,7 +1510,7 @@ def eval_all_images_ap(
     dataset: CocoDataset,
     model_name: str,
     output_root: Union[Path, str],
-    classes_mode: str = DEFAULT_CLASSES_MODE,
+    classes_mode: str,
     run_name: Optional[str] = None,
     max_images: Optional[int] = None,
     conf_threshold: Optional[float] = None,

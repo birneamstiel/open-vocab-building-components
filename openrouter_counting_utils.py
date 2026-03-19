@@ -28,8 +28,7 @@ SYNCED_DATASET_ROOT = Path(
     "labelme-test/dataset_coco"
 )
 SYNCED_DATASET_JSON_HINT = SYNCED_DATASET_ROOT / "annotations.json"
-DEFAULT_CLASSES_MODE = "present_only"
-VALID_CLASSES_MODES = ("present_only", "all")
+VALID_CLASSES_MODES = ("present_only", "all", "evaluated_images")
 VALID_PROVIDERS = ("openrouter", "sam3", "yoloe")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
 DEFAULT_REASONING_EFFORT = "low"
@@ -171,6 +170,17 @@ class CocoDataset:
         )
         return [self.cat_id_to_name[cat_id] for cat_id in present_cat_ids if cat_id in self.cat_id_to_name]
 
+    def classes_present_in_images(self, image_ids: Sequence[int]) -> List[str]:
+        selected_image_ids = {int(image_id) for image_id in image_ids}
+        present_cat_ids = sorted(
+            {
+                int(annotation["category_id"])
+                for image_id in selected_image_ids
+                for annotation in self.ann_by_image_id.get(image_id, [])
+            }
+        )
+        return [self.cat_id_to_name[cat_id] for cat_id in present_cat_ids if cat_id in self.cat_id_to_name]
+
     def gt_counts_for_image(self, image_id: int) -> Dict[str, int]:
         counts: Counter[str] = Counter()
         for annotation in self.ann_by_image_id.get(image_id, []):
@@ -181,10 +191,22 @@ class CocoDataset:
             counts[category_name] += 1
         return dict(counts)
 
-    def select_classes_for_image(self, image_id: int, classes_mode: str) -> Tuple[List[str], List[str]]:
+    def select_classes_for_image(
+        self,
+        image_id: int,
+        classes_mode: str,
+        *,
+        evaluated_classes: Optional[Sequence[str]] = None,
+    ) -> Tuple[List[str], List[str]]:
         normalized_mode = normalize_classes_mode(classes_mode)
         if normalized_mode == "all":
             return list(self.all_classes), list(self.all_classes)
+        if normalized_mode == "evaluated_images":
+            if evaluated_classes is None:
+                resolved_classes = self.classes_present_in_images([image_id])
+            else:
+                resolved_classes = [str(class_name) for class_name in evaluated_classes]
+            return resolved_classes, resolved_classes
 
         prompt_classes = self.classes_present_in_image(image_id)
         if not prompt_classes:
@@ -202,6 +224,8 @@ def normalize_classes_mode(classes_mode: str) -> str:
     normalized = classes_mode.strip().lower()
     if normalized in {"all", "all_classes", "full"}:
         return "all"
+    if normalized in {"evaluated_images", "evaluated", "eval_images", "selected_images", "subset"}:
+        return "evaluated_images"
     if normalized in {"present_only", "present", "gt_only"}:
         return "present_only"
     raise ValueError(
@@ -366,7 +390,7 @@ def initialize_provider_resources(
             checkpoint_path=str(Path(sam3_checkpoint).expanduser().resolve())
             if sam3_checkpoint is not None
             else None,
-            threshold=conf_threshold if conf_threshold is not None else 0.5,
+            threshold=conf_threshold if conf_threshold is not None else 0.3,
         )
         return resources
 
@@ -468,6 +492,16 @@ def run_inference_on_image(
         yoloe_runtime=yoloe_runtime,
         conf_threshold=conf_threshold,
     )
+
+
+def build_empty_detection_inference(image_size_wh: Tuple[int, int]) -> Dict[str, Any]:
+    response_json = {"detections": []}
+    return {
+        "response_text": json.dumps(response_json, ensure_ascii=False),
+        "response_json": response_json,
+        "detections": [],
+        "input_image_size_wh": image_size_wh,
+    }
 
 
 def infer_model_config(model_name: str) -> ModelConfig:
@@ -1146,12 +1180,13 @@ def render_and_save_viz(
 
 
 def eval_one_image(
+    *,
     dataset: CocoDataset,
     model_name: str,
     output_root: Union[Path, str],
     image_name: Optional[str] = None,
     image_id: Optional[int] = None,
-    classes_mode: str = DEFAULT_CLASSES_MODE,
+    classes_mode: str,
     run_name: Optional[str] = None,
     save: bool = True,
     conf_threshold: Optional[float] = None,
@@ -1165,9 +1200,16 @@ def eval_one_image(
     image_record = dataset.get_image_record(image_id=image_id, file_name=image_name)
     resolved_image_id = int(image_record["id"])
     pil_image, image_path = dataset.load_pil_image(image_record)
+    normalized_classes_mode = normalize_classes_mode(classes_mode)
+    evaluated_classes = (
+        dataset.classes_present_in_images([resolved_image_id])
+        if normalized_classes_mode == "evaluated_images"
+        else None
+    )
     classes_for_prompt, classes_for_eval = dataset.select_classes_for_image(
         resolved_image_id,
-        classes_mode,
+        normalized_classes_mode,
+        evaluated_classes=evaluated_classes,
     )
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     normalized_provider = normalize_provider(provider)
@@ -1182,7 +1224,7 @@ def eval_one_image(
             "run_dir": str(run_dir),
             "mode": "single_image",
             "coco_json": str(dataset.coco_json_path),
-            "classes_mode": normalize_classes_mode(classes_mode),
+            "classes_mode": normalized_classes_mode,
             "image_id": resolved_image_id,
             "file_name": image_record.get("file_name"),
             "model_name": model_name,
@@ -1199,7 +1241,7 @@ def eval_one_image(
         dataset=dataset,
         model_name=model_name,
         provider=normalized_provider,
-        classes_mode=classes_mode,
+        classes_mode=normalized_classes_mode,
         conf_threshold=conf_threshold,
         output_root=output_root,
         run_dir=run_dir,
@@ -1216,18 +1258,21 @@ def eval_one_image(
 
     try:
         gt_counts = dataset.gt_counts_for_image(resolved_image_id)
-        inference = run_inference_on_image(
-            provider=normalized_provider,
-            pil_image=pil_image,
-            image_path=image_path,
-            classes=classes_for_prompt,
-            model_name=model_name,
-            reasoning_effort=requested_reasoning_effort,
-            client=client,
-            sam3_runtime=sam3_runtime,
-            yoloe_runtime=yoloe_runtime,
-            conf_threshold=conf_threshold,
-        )
+        if classes_for_prompt:
+            inference = run_inference_on_image(
+                provider=normalized_provider,
+                pil_image=pil_image,
+                image_path=image_path,
+                classes=classes_for_prompt,
+                model_name=model_name,
+                reasoning_effort=requested_reasoning_effort,
+                client=client,
+                sam3_runtime=sam3_runtime,
+                yoloe_runtime=yoloe_runtime,
+                conf_threshold=conf_threshold,
+            )
+        else:
+            inference = build_empty_detection_inference(pil_image.size)
         pred_counts = pred_counts_from_detection_json(
             inference["detections"],
             conf_threshold=conf_threshold,
@@ -1245,7 +1290,7 @@ def eval_one_image(
             "model_name": model_name,
             "provider": normalized_provider,
             "input_wh": inference["input_image_size_wh"],
-            "classes_mode": normalize_classes_mode(classes_mode),
+            "classes_mode": normalized_classes_mode,
             "classes_for_prompt": classes_for_prompt,
             "reasoning_effort_used": effective_reasoning_effort,
             "df": dataframe,
@@ -1334,10 +1379,11 @@ def eval_one_image(
 
 
 def eval_all_images(
+    *,
     dataset: CocoDataset,
     model_name: str,
     output_root: Union[Path, str],
-    classes_mode: str = DEFAULT_CLASSES_MODE,
+    classes_mode: str,
     run_name: Optional[str] = None,
     max_images: Optional[int] = None,
     save: bool = True,
@@ -1354,11 +1400,18 @@ def eval_all_images(
     per_image_table = build_per_image_table()
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     details_path: Optional[Path] = None
+    normalized_classes_mode = normalize_classes_mode(classes_mode)
     normalized_provider = normalize_provider(provider)
     requested_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     effective_reasoning_effort = resolve_effective_reasoning_effort(
         normalized_provider,
         requested_reasoning_effort,
+    )
+    selected_images = dataset.iter_images(max_images=max_images)
+    evaluated_classes = (
+        dataset.classes_present_in_images([int(image_record["id"]) for image_record in selected_images])
+        if normalized_classes_mode == "evaluated_images"
+        else None
     )
     details_path = run_dir / "per_image_details.jsonl"
     write_json(
@@ -1367,7 +1420,7 @@ def eval_all_images(
             "run_dir": str(run_dir),
             "mode": "dataset",
             "coco_json": str(dataset.coco_json_path),
-            "classes_mode": normalize_classes_mode(classes_mode),
+            "classes_mode": normalized_classes_mode,
             "max_images": max_images,
             "model_name": model_name,
             "provider": normalized_provider,
@@ -1385,7 +1438,7 @@ def eval_all_images(
         dataset=dataset,
         model_name=model_name,
         provider=normalized_provider,
-        classes_mode=classes_mode,
+        classes_mode=normalized_classes_mode,
         conf_threshold=conf_threshold,
         output_root=output_root,
         run_dir=run_dir,
@@ -1402,11 +1455,15 @@ def eval_all_images(
 
     try:
         for step_index, image_record in enumerate(
-            tqdm(dataset.iter_images(max_images=max_images), desc="Evaluating images"),
+            tqdm(selected_images, desc="Evaluating images"),
             start=1,
         ):
             image_id = int(image_record["id"])
-            classes_for_prompt, classes_for_eval = dataset.select_classes_for_image(image_id, classes_mode)
+            classes_for_prompt, classes_for_eval = dataset.select_classes_for_image(
+                image_id,
+                normalized_classes_mode,
+                evaluated_classes=evaluated_classes,
+            )
 
             try:
                 pil_image, image_path = dataset.load_pil_image(image_record)
@@ -1431,18 +1488,21 @@ def eval_all_images(
             gt_counts = dataset.gt_counts_for_image(image_id)
 
             try:
-                inference = run_inference_on_image(
-                    provider=normalized_provider,
-                    pil_image=pil_image,
-                    image_path=image_path,
-                    classes=classes_for_prompt,
-                    model_name=model_name,
-                    reasoning_effort=requested_reasoning_effort,
-                    client=client,
-                    sam3_runtime=sam3_runtime,
-                    yoloe_runtime=yoloe_runtime,
-                    conf_threshold=conf_threshold,
-                )
+                if classes_for_prompt:
+                    inference = run_inference_on_image(
+                        provider=normalized_provider,
+                        pil_image=pil_image,
+                        image_path=image_path,
+                        classes=classes_for_prompt,
+                        model_name=model_name,
+                        reasoning_effort=requested_reasoning_effort,
+                        client=client,
+                        sam3_runtime=sam3_runtime,
+                        yoloe_runtime=yoloe_runtime,
+                        conf_threshold=conf_threshold,
+                    )
+                else:
+                    inference = build_empty_detection_inference(pil_image.size)
                 pred_counts = pred_counts_from_detection_json(
                     inference["detections"],
                     conf_threshold=conf_threshold,
@@ -1603,7 +1663,7 @@ def eval_all_images(
             "per_class_df": per_class_df,
             "aggregate_summary": aggregate_summary,
             "run_dir": str(run_dir),
-            "classes_mode": normalize_classes_mode(classes_mode),
+            "classes_mode": normalized_classes_mode,
             "provider": normalized_provider,
             "model_name": model_name,
             "max_images": max_images,

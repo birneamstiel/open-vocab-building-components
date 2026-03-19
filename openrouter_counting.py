@@ -12,10 +12,11 @@ SYNCED_DATASET_JSON_HINT = Path(
     "evaluation_dataset/UC3/"
     "labelme-test/dataset_coco/annotations.json"
 )
-VALID_CLASSES_MODES = ("present_only", "all")
+VALID_CLASSES_MODES = ("present_only", "all", "evaluated_images")
 VALID_PROVIDERS = ("openrouter", "sam3", "yoloe")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
 DEFAULT_REASONING_EFFORT = "low"
+DEFAULT_CLASSES_MODE = "present_only"
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -77,8 +78,11 @@ def build_parser() -> argparse.ArgumentParser:
     shared.add_argument(
         "--classes-mode",
         choices=VALID_CLASSES_MODES,
-        default="present_only",
-        help="Prompt only classes present in the GT for each image, or all dataset classes.",
+        default=DEFAULT_CLASSES_MODE,
+        help=(
+            "Class selection mode: use only GT classes present in each image, "
+            "all dataset classes, or the union of classes present in the evaluated image subset."
+        ),
     )
     shared.add_argument(
         "--conf-threshold",
