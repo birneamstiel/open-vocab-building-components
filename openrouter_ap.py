@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     shared.add_argument(
         "--classes-mode",
         choices=VALID_CLASSES_MODES,
-        default="present_only",
+        default="all",
         help="Prompt only classes present in the GT for each image, or all dataset classes.",
     )
     shared.add_argument(

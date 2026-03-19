@@ -8,18 +8,18 @@ from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
+import numpy as np
 import pandas as pd
 import pycocotools.mask as mask_utils
 import wandb
 from openai import OpenAI
-from PIL import Image
+from PIL import Image, ImageDraw
 from pycocotools.coco import COCO
 from pycocotools.cocoeval import COCOeval
 from tqdm import tqdm
 
 from openrouter_counting_utils import (
     CocoDataset,
-    DEFAULT_CLASSES_MODE,
     DEFAULT_REASONING_EFFORT,
     append_jsonl,
     create_openrouter_client,
@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 VALID_IOU_TYPES = ("bbox", "segm")
 VALID_IOU_TYPE_ARGS = ("bbox", "segm", "both")
 DEFAULT_AP_WANDB_PROJECT = "long-tail-open-vocabulary-coco-ap"
+DEFAULT_CLASSES_MODE = "all"
 COCO_STAT_INDEX = {
     "AP": 0,
     "AP50": 1,
@@ -781,6 +782,81 @@ def build_ap_wandb_tables(
     }
 
 
+def prediction_color(index: int) -> Tuple[int, int, int]:
+    palette = [
+        (230, 57, 70),
+        (29, 53, 87),
+        (69, 123, 157),
+        (42, 157, 143),
+        (233, 196, 106),
+        (244, 162, 97),
+        (231, 111, 81),
+        (118, 200, 147),
+    ]
+    return palette[index % len(palette)]
+
+
+def decode_prediction_mask(prediction: Mapping[str, Any]) -> Optional[np.ndarray]:
+    segmentation = prediction.get("segmentation")
+    if segmentation is None:
+        return None
+    decoded = mask_utils.decode(
+        {
+            "size": [int(segmentation["size"][0]), int(segmentation["size"][1])],
+            "counts": segmentation["counts"],
+        }
+    )
+    if decoded.ndim == 3:
+        decoded = decoded[:, :, 0]
+    return np.asarray(decoded, dtype=bool)
+
+
+def render_and_save_ap_viz(
+    *,
+    pil_image: Image.Image,
+    predictions: Sequence[Mapping[str, Any]],
+    category_id_to_name: Mapping[int, str],
+    out_path: Union[Path, str],
+    draw_labels: bool = True,
+) -> str:
+    target_path = Path(out_path)
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+
+    base = pil_image.convert("RGBA")
+    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    overlay_pixels = np.array(overlay, dtype=np.uint8)
+
+    for index, prediction in enumerate(predictions):
+        mask = decode_prediction_mask(prediction)
+        if mask is None:
+            continue
+        color = prediction_color(index)
+        overlay_pixels[mask] = np.array([color[0], color[1], color[2], 90], dtype=np.uint8)
+
+    composited = Image.alpha_composite(base, Image.fromarray(overlay_pixels, mode="RGBA"))
+    draw = ImageDraw.Draw(composited)
+
+    for index, prediction in enumerate(predictions):
+        color = prediction_color(index)
+        x, y, width, height = [float(value) for value in prediction["bbox"]]
+        draw.rectangle(
+            [x, y, x + width, y + height],
+            outline=color + (255,),
+            width=3,
+        )
+        if draw_labels:
+            category_name = category_id_to_name.get(
+                int(prediction["category_id"]),
+                str(prediction["category_id"]),
+            )
+            label = f"{category_name} {float(prediction['score']):.2f}"
+            text_origin = (x + 2, max(0.0, y - 14))
+            draw.text(text_origin, label, fill=color + (255,))
+
+    composited.convert("RGB").save(target_path)
+    return str(target_path)
+
+
 def build_per_class_metrics(
     *,
     coco_gt: COCO,
@@ -1087,6 +1163,7 @@ def run_ap_evaluation(
 
     all_predictions: List[Dict[str, Any]] = []
     per_image_rows: List[Dict[str, Any]] = []
+    visualization_paths: List[Path] = []
     coco_gt = COCO(str(dataset.coco_json_path))
 
     try:
@@ -1107,6 +1184,23 @@ def run_ap_evaluation(
                 current_image_id = int(image_record["id"])
                 current_predictions = predictions_by_image.get(current_image_id, [])
                 issues = issues_by_image.get(current_image_id, [])
+                viz_path_str = None
+                viz_error = None
+                try:
+                    pil_image, _ = dataset.load_pil_image(image_record)
+                    viz_name = (
+                        f"{current_image_id}_"
+                        f"{Path(str(image_record.get('file_name', 'image'))).name.replace('/', '_')}.png"
+                    )
+                    viz_path_str = render_and_save_ap_viz(
+                        pil_image=pil_image,
+                        predictions=current_predictions,
+                        category_id_to_name=dataset.cat_id_to_name,
+                        out_path=run_dir / "visualizations" / viz_name,
+                    )
+                    visualization_paths.append(Path(viz_path_str))
+                except Exception as exc:
+                    viz_error = repr(exc)
                 row = {
                     "image_id": current_image_id,
                     "file_name": image_record.get("file_name"),
@@ -1117,6 +1211,8 @@ def run_ap_evaluation(
                     ),
                     "num_issues": len(issues),
                     "prediction_source": "file",
+                    "viz_path": viz_path_str,
+                    "viz_error": viz_error,
                 }
                 per_image_rows.append(row)
                 append_jsonl(
@@ -1150,6 +1246,23 @@ def run_ap_evaluation(
                     )
                     current_predictions = image_result["predictions"]
                     all_predictions.extend(current_predictions)
+                    viz_path_str = None
+                    viz_error = None
+                    try:
+                        pil_image, _ = dataset.load_pil_image(image_record)
+                        viz_name = (
+                            f"{current_image_id}_"
+                            f"{Path(str(image_record.get('file_name', 'image'))).name.replace('/', '_')}.png"
+                        )
+                        viz_path_str = render_and_save_ap_viz(
+                            pil_image=pil_image,
+                            predictions=current_predictions,
+                            category_id_to_name=dataset.cat_id_to_name,
+                            out_path=run_dir / "visualizations" / viz_name,
+                        )
+                        visualization_paths.append(Path(viz_path_str))
+                    except Exception as exc:
+                        viz_error = repr(exc)
                     row = {
                         "image_id": current_image_id,
                         "file_name": image_record.get("file_name"),
@@ -1160,6 +1273,8 @@ def run_ap_evaluation(
                         ),
                         "num_issues": len(image_result["issues"]),
                         "prediction_source": "live",
+                        "viz_path": viz_path_str,
+                        "viz_error": viz_error,
                     }
                     per_image_rows.append(row)
                     append_jsonl(
@@ -1172,6 +1287,8 @@ def run_ap_evaluation(
                             "response_text": image_result["response_text"],
                             "response_json": image_result["response_json"],
                             "input_wh": image_result["input_wh"],
+                            "viz_path": viz_path_str,
+                            "viz_error": viz_error,
                         },
                     )
                     log_wandb_metrics(
@@ -1296,6 +1413,7 @@ def run_ap_evaluation(
                 per_class_path,
                 details_path,
                 summary_csv_path,
+                *visualization_paths,
             ),
         )
 

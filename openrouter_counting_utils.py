@@ -374,7 +374,7 @@ def initialize_provider_resources(
 
     resources["yoloe_runtime"] = load_yoloe_runtime(
         model_name=model_name,
-        threshold=conf_threshold if conf_threshold is not None else 0.5,
+        threshold=conf_threshold if conf_threshold is not None else 0.1,
     )
     return resources
 
