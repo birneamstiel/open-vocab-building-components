@@ -46,7 +46,6 @@ if TYPE_CHECKING:
 
 VALID_IOU_TYPES = ("bbox", "segm")
 VALID_IOU_TYPE_ARGS = ("bbox", "segm", "both")
-DEFAULT_AP_WANDB_PROJECT = "long-tail-open-vocabulary-coco-ap"
 COCO_STAT_INDEX = {
     "AP": 0,
     "AP50": 1,
@@ -915,6 +914,7 @@ def build_run_payload(
     dataset: CocoDataset,
     provider: str,
     model_name: str,
+    wandb_project: str,
     run_dir: Path,
     command_mode: str,
     classes_mode: str,
@@ -933,6 +933,7 @@ def build_run_payload(
         "mode": command_mode,
         "provider": provider,
         "model_name": model_name,
+        "wandb_project": wandb_project,
         "prediction_source": "file" if predictions_json is not None else "live",
         "predictions_json": str(Path(predictions_json).expanduser().resolve())
         if predictions_json is not None
@@ -960,6 +961,7 @@ def create_ap_wandb_run(
     dataset: CocoDataset,
     provider: str,
     model_name: str,
+    wandb_project: str,
     output_root: Union[Path, str],
     run_dir: Path,
     command_mode: str,
@@ -976,6 +978,7 @@ def create_ap_wandb_run(
         command_mode=command_mode,
         dataset=dataset,
         model_name=model_name,
+        wandb_project=wandb_project,
         provider=provider,
         classes_mode=classes_mode,
         conf_threshold=conf_threshold,
@@ -985,8 +988,6 @@ def create_ap_wandb_run(
         image_name=image_name,
         reasoning_effort_used=reasoning_effort_used,
         sam3_checkpoint=sam3_checkpoint,
-        project_env_var="WANDB_COCO_AP_PROJECT",
-        default_project=DEFAULT_AP_WANDB_PROJECT,
     )
     wandb_run.config.update(
         {
@@ -1125,6 +1126,7 @@ def run_ap_evaluation(
     *,
     dataset: CocoDataset,
     model_name: str,
+    wandb_project: str,
     output_root: Union[Path, str],
     provider: str,
     requested_iou_types: Sequence[str],
@@ -1176,6 +1178,7 @@ def run_ap_evaluation(
         dataset=dataset,
         provider=normalized_provider,
         model_name=model_name,
+        wandb_project=wandb_project,
         output_root=output_root,
         run_dir=run_dir,
         command_mode=command_mode,
@@ -1403,6 +1406,7 @@ def run_ap_evaluation(
             dataset=dataset,
             provider=normalized_provider,
             model_name=model_name,
+            wandb_project=wandb_project,
             run_dir=run_dir,
             command_mode=command_mode,
             classes_mode=normalized_classes_mode,
@@ -1469,6 +1473,7 @@ def eval_one_image_ap(
     *,
     dataset: CocoDataset,
     model_name: str,
+    wandb_project: str,
     output_root: Union[Path, str],
     image_name: Optional[str] = None,
     image_id: Optional[int] = None,
@@ -1487,6 +1492,7 @@ def eval_one_image_ap(
     return run_ap_evaluation(
         dataset=dataset,
         model_name=model_name,
+        wandb_project=wandb_project,
         output_root=output_root,
         provider=provider,
         requested_iou_types=requested_iou_types,
@@ -1509,6 +1515,7 @@ def eval_all_images_ap(
     *,
     dataset: CocoDataset,
     model_name: str,
+    wandb_project: str,
     output_root: Union[Path, str],
     classes_mode: str,
     run_name: Optional[str] = None,
@@ -1526,6 +1533,7 @@ def eval_all_images_ap(
     return run_ap_evaluation(
         dataset=dataset,
         model_name=model_name,
+        wandb_project=wandb_project,
         output_root=output_root,
         provider=provider,
         requested_iou_types=requested_iou_types,

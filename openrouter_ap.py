@@ -37,6 +37,11 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="Path to a .env file containing WANDB_API_KEY and any provider-specific credentials.",
     )
+    parser.add_argument(
+        "--wandb-project",
+        required=True,
+        help="Weights & Biases project id used for this evaluation run.",
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -190,6 +195,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"Loaded environment variables from {loaded_env.path}")
 
     try:
+        wandb_project = args.wandb_project.strip()
+        if not wandb_project:
+            parser.error("--wandb-project must not be empty.")
         provider = normalize_provider(args.provider)
         needs_live_inference = args.predictions_json is None
         validation_provider = provider if needs_live_inference else "sam3"
@@ -236,6 +244,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 dataset=dataset,
                 image_name=args.image_name,
                 model_name=model_name,
+                wandb_project=wandb_project,
                 output_root=args.output_root,
                 run_name=args.run_name,
                 classes_mode=args.classes_mode,
@@ -255,6 +264,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         result = eval_all_images_ap(
             dataset=dataset,
             model_name=model_name,
+            wandb_project=wandb_project,
             output_root=args.output_root,
             run_name=args.run_name,
             classes_mode=args.classes_mode,

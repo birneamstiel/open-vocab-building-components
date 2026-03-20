@@ -32,7 +32,6 @@ VALID_CLASSES_MODES = ("present_only", "all", "evaluated_images")
 VALID_PROVIDERS = ("openrouter", "sam3", "yoloe")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
 DEFAULT_REASONING_EFFORT = "low"
-DEFAULT_COUNTING_WANDB_PROJECT = "long-tail-open-vocabulary-counting"
 WANDB_REQUIRED_ENV_VARS = ("WANDB_API_KEY",)
 
 
@@ -849,6 +848,7 @@ def build_wandb_config(
     command_mode: str,
     dataset: CocoDataset,
     model_name: str,
+    wandb_project: str,
     provider: str,
     classes_mode: str,
     conf_threshold: Optional[float],
@@ -861,6 +861,7 @@ def build_wandb_config(
 ) -> Dict[str, Any]:
     config: Dict[str, Any] = {
         "command_mode": command_mode,
+        "wandb_project": wandb_project,
         "provider": normalize_provider(provider),
         "model_name": model_name,
         "coco_json": str(dataset.coco_json_path),
@@ -888,6 +889,7 @@ def create_wandb_run(
     command_mode: str,
     dataset: CocoDataset,
     model_name: str,
+    wandb_project: str,
     provider: str,
     classes_mode: str,
     conf_threshold: Optional[float],
@@ -897,8 +899,6 @@ def create_wandb_run(
     image_name: Optional[str] = None,
     reasoning_effort_used: Optional[str] = None,
     sam3_checkpoint: Optional[Union[Path, str]] = None,
-    project_env_var: str = "WANDB_COUNTING_PROJECT",
-    default_project: str = DEFAULT_COUNTING_WANDB_PROJECT,
 ) -> Any:
     require_wandb_api_key()
     wandb.login(key=require_wandb_api_key(), relogin=True)
@@ -906,7 +906,7 @@ def create_wandb_run(
     group = os.environ.get("WANDB_RUN_GROUP", "").strip() or None
     tags = [normalize_provider(provider), normalize_classes_mode(classes_mode), command_mode]
     return wandb.init(
-        project=os.environ.get(project_env_var, default_project).strip() or default_project,
+        project=wandb_project,
         entity=entity,
         group=group,
         job_type=command_mode,
@@ -917,6 +917,7 @@ def create_wandb_run(
             command_mode=command_mode,
             dataset=dataset,
             model_name=model_name,
+            wandb_project=wandb_project,
             provider=provider,
             classes_mode=classes_mode,
             conf_threshold=conf_threshold,
@@ -1183,6 +1184,7 @@ def eval_one_image(
     *,
     dataset: CocoDataset,
     model_name: str,
+    wandb_project: str,
     output_root: Union[Path, str],
     image_name: Optional[str] = None,
     image_id: Optional[int] = None,
@@ -1228,6 +1230,7 @@ def eval_one_image(
             "image_id": resolved_image_id,
             "file_name": image_record.get("file_name"),
             "model_name": model_name,
+            "wandb_project": wandb_project,
             "provider": normalized_provider,
             "conf_threshold": conf_threshold,
             "reasoning_effort_used": effective_reasoning_effort,
@@ -1240,6 +1243,7 @@ def eval_one_image(
         command_mode="eval-one",
         dataset=dataset,
         model_name=model_name,
+        wandb_project=wandb_project,
         provider=normalized_provider,
         classes_mode=normalized_classes_mode,
         conf_threshold=conf_threshold,
@@ -1382,6 +1386,7 @@ def eval_all_images(
     *,
     dataset: CocoDataset,
     model_name: str,
+    wandb_project: str,
     output_root: Union[Path, str],
     classes_mode: str,
     run_name: Optional[str] = None,
@@ -1423,6 +1428,7 @@ def eval_all_images(
             "classes_mode": normalized_classes_mode,
             "max_images": max_images,
             "model_name": model_name,
+            "wandb_project": wandb_project,
             "provider": normalized_provider,
             "num_images_in_coco": dataset.num_images,
             "conf_threshold": conf_threshold,
@@ -1437,6 +1443,7 @@ def eval_all_images(
         command_mode="eval-all",
         dataset=dataset,
         model_name=model_name,
+        wandb_project=wandb_project,
         provider=normalized_provider,
         classes_mode=normalized_classes_mode,
         conf_threshold=conf_threshold,

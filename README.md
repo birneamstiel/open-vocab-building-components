@@ -9,7 +9,6 @@ uv sync
 Create a `.env` file with:
 ```
 WANDB_API_KEY=...
-WANDB_PROJECT=openrouter-counting-eval
 WANDB_ENTITY=...
 OPENROUTER_API_KEY=...
 ```
@@ -20,6 +19,7 @@ OPENROUTER_API_KEY=...
 ```
 uv run python openrouter_counting.py eval-one \
   --env-file .env.local \
+  --wandb-project long-tail-open-vocabulary-counting \
   --coco-json "evaluation_dataset/UC3/labelme-test/dataset_coco/annotations.json" \
   --model google/gemini-2.5-pro \
   --output-root runs \
@@ -29,6 +29,7 @@ uv run python openrouter_counting.py eval-one \
 ```
 uv run python openrouter_counting.py eval-all \
   --env-file .env.local \
+  --wandb-project long-tail-open-vocabulary-counting \
   --coco-json "evaluation_dataset/UC3/labelme-test/dataset_coco/annotations.json" \
   --model qwen/qwen2.5-vl-72b-instruct \
   --output-root runs
