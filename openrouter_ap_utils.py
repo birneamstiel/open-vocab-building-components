@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import base64
 import io
 import json
 from collections import defaultdict
@@ -39,6 +40,7 @@ from openrouter_counting_utils import (
     update_wandb_summary,
     write_json,
 )
+from gemini_inference import resolve_gemini_reasoning_effort, run_gemini_inference_on_image
 
 if TYPE_CHECKING:
     from sam3_inference import Sam3Runtime
@@ -235,7 +237,8 @@ def run_openrouter_ap_inference_on_image(
     client: Optional[OpenAI] = None,
 ) -> Dict[str, Any]:
     model_config = infer_model_config(model_name)
-    resized_image = resize_preserving_aspect(pil_image, model_config.resize_long_edge)
+    # resized_image = resize_preserving_aspect(pil_image, model_config.resize_long_edge)
+    resized_image = pil_image
     prompt = build_ap_prompt(classes, include_segmentation=include_segmentation)
     response_format = build_ap_response_format(
         classes=classes,
@@ -471,6 +474,126 @@ def openrouter_response_to_coco_predictions(
                     "image_id": image_id,
                     "label": detection.get("label"),
                     "code": "invalid_openrouter_detection",
+                    "message": str(exc),
+                }
+            )
+    return predictions, issues
+
+
+def decode_base64_mask_image(mask_payload: str) -> Image.Image:
+    normalized = mask_payload.strip()
+    if normalized.startswith("data:"):
+        normalized = normalized.split(",", 1)[1]
+    mask_bytes = base64.b64decode(normalized)
+    with Image.open(io.BytesIO(mask_bytes)) as mask_image:
+        return mask_image.convert("L")
+
+
+def normalized_box_to_absolute_xyxy(
+    box: Mapping[str, Any],
+    image_size_wh: Tuple[int, int],
+) -> Tuple[int, int, int, int]:
+    x, y, width, height = normalized_box_to_coco_bbox(box, image_size_wh)
+    image_width, image_height = image_size_wh
+    x0 = max(0, min(image_width, int(np.floor(x))))
+    y0 = max(0, min(image_height, int(np.floor(y))))
+    x1 = max(x0 + 1, min(image_width, int(np.ceil(x + width))))
+    y1 = max(y0 + 1, min(image_height, int(np.ceil(y + height))))
+    if x1 <= x0 or y1 <= y0:
+        raise ValueError("Bounding box must have positive pixel area.")
+    return x0, y0, x1, y1
+
+
+def bbox_mask_to_coco_rle(
+    mask_payload: str,
+    *,
+    box: Mapping[str, Any],
+    image_size_wh: Tuple[int, int],
+) -> Dict[str, Any]:
+    x0, y0, x1, y1 = normalized_box_to_absolute_xyxy(box, image_size_wh)
+    image_width, image_height = image_size_wh
+    mask_image = decode_base64_mask_image(mask_payload)
+    mask_image = mask_image.resize((x1 - x0, y1 - y0), Image.Resampling.BILINEAR)
+    mask_array = np.asarray(mask_image, dtype=np.uint8) > 127
+    if not np.any(mask_array):
+        raise ValueError("Mask thresholded to empty.")
+    full_mask = np.zeros((image_height, image_width), dtype=np.uint8)
+    full_mask[y0:y1, x0:x1][mask_array] = 1
+    encoded = mask_utils.encode(np.asfortranarray(full_mask))
+    counts = encoded["counts"]
+    if isinstance(counts, bytes):
+        counts = counts.decode("utf-8")
+    return {
+        "size": [int(encoded["size"][0]), int(encoded["size"][1])],
+        "counts": counts,
+    }
+
+
+def gemini_response_to_coco_predictions(
+    *,
+    response_json: Mapping[str, Any],
+    image_id: int,
+    image_size_wh: Tuple[int, int],
+    cat_name_to_id: Mapping[str, int],
+    include_segmentation: bool,
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    predictions: List[Dict[str, Any]] = []
+    issues: List[Dict[str, Any]] = []
+
+    for detection in response_json.get("detections", []):
+        try:
+            label = str(detection["label"])
+            category_id = cat_name_to_id[label]
+            raw_score = detection.get("confidence")
+            score = 1.0
+            if raw_score:
+                score = float(raw_score)
+            if not 0.0 <= score <= 1.0:
+                raise ValueError("Confidence must be within [0, 1].")
+            bbox = normalized_box_to_coco_bbox(detection["box_2d"], image_size_wh)
+            segmentation = None
+            if include_segmentation:
+                raw_mask = str(detection.get("mask", "")).strip()
+                if not raw_mask:
+                    issues.append(
+                        {
+                            "image_id": image_id,
+                            "label": detection.get("label"),
+                            "code": "invalid_gemini_mask",
+                            "message": "Segmentation mask is missing.",
+                        }
+                    )
+                else:
+                    try:
+                        segmentation = bbox_mask_to_coco_rle(
+                            raw_mask,
+                            box=detection["box_2d"],
+                            image_size_wh=image_size_wh,
+                        )
+                    except Exception as exc:
+                        issues.append(
+                            {
+                                "image_id": image_id,
+                                "label": detection.get("label"),
+                                "code": "invalid_gemini_mask",
+                                "message": str(exc),
+                            }
+                        )
+            predictions.append(
+                build_prediction_entry(
+                    image_id=image_id,
+                    category_id=category_id,
+                    score=score,
+                    bbox=bbox,
+                    segmentation=segmentation,
+                )
+            )
+        except Exception as exc:
+            issues.append(
+                {
+                    "image_id": image_id,
+                    "label": detection.get("label"),
+                    "code": "invalid_gemini_detection",
                     "message": str(exc),
                 }
             )
@@ -1070,6 +1193,32 @@ def collect_live_predictions_for_image(
             "input_wh": inference["input_image_size_wh"],
         }
 
+    if provider == "gemini":
+        inference = run_gemini_inference_on_image(
+            pil_image=pil_image,
+            classes=classes_for_prompt,
+            model_name=model_name,
+            include_segmentation=include_segmentation,
+            reasoning_effort=reasoning_effort or DEFAULT_REASONING_EFFORT,
+            client=client,
+        )
+        predictions, issues = gemini_response_to_coco_predictions(
+            response_json=inference["response_json"],
+            image_id=image_id,
+            image_size_wh=inference["input_image_size_wh"],
+            cat_name_to_id=cat_name_to_id,
+            include_segmentation=include_segmentation,
+        )
+        return {
+            "image_path": str(image_path),
+            "classes_for_prompt": classes_for_prompt,
+            "predictions": predictions,
+            "issues": issues,
+            "response_text": inference["response_text"],
+            "response_json": inference["response_json"],
+            "input_wh": inference["input_image_size_wh"],
+        }
+
     if provider == "sam3":
         from sam3_inference import run_sam3_multiclass_inference
 
@@ -1095,6 +1244,9 @@ def collect_live_predictions_for_image(
             "response_json": inference["serialized_response"],
             "input_wh": inference["input_image_size_wh"],
         }
+
+    if provider != "yoloe":
+        raise RuntimeError(f"Unsupported AP provider: {provider}")
 
     from yoloe_inference import run_yoloe_inference
 
@@ -1152,6 +1304,11 @@ def run_ap_evaluation(
         normalized_provider,
         requested_reasoning_effort,
     )
+    if normalized_provider == "gemini":
+        effective_reasoning_effort = resolve_gemini_reasoning_effort(
+            model_name,
+            requested_reasoning_effort,
+        )
 
     if image_name is not None or image_id is not None:
         image_record = dataset.get_image_record(image_id=image_id, file_name=image_name)

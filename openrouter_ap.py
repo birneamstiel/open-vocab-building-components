@@ -13,7 +13,7 @@ SYNCED_DATASET_JSON_HINT = Path(
     "labelme-test/dataset_coco/annotations.json"
 )
 VALID_CLASSES_MODES = ("present_only", "all", "evaluated_images")
-VALID_PROVIDERS = ("openrouter", "sam3", "yoloe")
+VALID_PROVIDERS = ("openrouter", "gemini", "sam3", "yoloe")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
 VALID_IOU_TYPES = ("bbox", "segm", "both")
 DEFAULT_REASONING_EFFORT = "low"
@@ -23,7 +23,7 @@ DEFAULT_CLASSES_MODE = "evaluated_images"
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Evaluate OpenRouter or local SAM3/YOLOE predictions with COCO-style AP "
+            "Evaluate OpenRouter, native Gemini, or local SAM3/YOLOE predictions with COCO-style AP "
             "for bbox and instance segmentation."
         ),
         epilog=(
@@ -62,7 +62,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--model",
         default=None,
         help=(
-            "OpenRouter model id, optional run label for local SAM3 mode, "
+            "OpenRouter model id, native Gemini model id, optional run label for local SAM3 mode, "
             "or YOLOE model size/checkpoint. Ignored when --predictions-json is supplied."
         ),
     )
@@ -102,7 +102,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=VALID_REASONING_EFFORTS,
         default=DEFAULT_REASONING_EFFORT,
         help=(
-            "OpenRouter reasoning effort. Ignored for local SAM3, YOLOE, and offline prediction-file runs. "
+            "Provider reasoning effort. Ignored for local SAM3, YOLOE, and offline prediction-file runs. "
             f"Defaults to {DEFAULT_REASONING_EFFORT}."
         ),
     )
@@ -210,8 +210,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             "yoloe_runtime": None,
         }
         if needs_live_inference:
-            if provider == "openrouter" and not model_name:
-                parser.error("--model is required when --provider openrouter unless --predictions-json is used.")
+            if provider in {"openrouter", "gemini"} and not model_name:
+                parser.error(
+                    "--model is required when --provider openrouter or --provider gemini unless "
+                    "--predictions-json is used."
+                )
             if provider == "sam3" and not model_name:
                 model_name = "sam3-local"
 

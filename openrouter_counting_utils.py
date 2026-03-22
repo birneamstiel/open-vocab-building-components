@@ -29,7 +29,7 @@ SYNCED_DATASET_ROOT = Path(
 )
 SYNCED_DATASET_JSON_HINT = SYNCED_DATASET_ROOT / "annotations.json"
 VALID_CLASSES_MODES = ("present_only", "all", "evaluated_images")
-VALID_PROVIDERS = ("openrouter", "sam3", "yoloe")
+VALID_PROVIDERS = ("openrouter", "gemini", "sam3", "yoloe")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
 DEFAULT_REASONING_EFFORT = "low"
 WANDB_REQUIRED_ENV_VARS = ("WANDB_API_KEY",)
@@ -326,8 +326,31 @@ def require_env_var(var_name: str, env_load: Optional[EnvLoadResult] = None) -> 
     )
 
 
+def require_any_env_var(
+    var_names: Sequence[str],
+    env_load: Optional[EnvLoadResult] = None,
+) -> str:
+    for var_name in var_names:
+        value = os.environ.get(var_name, "").strip()
+        if not value:
+            continue
+        if env_load is not None and var_name not in env_load.loaded_keys:
+            continue
+        return value
+    joined_names = " or ".join(var_names)
+    if env_load is not None:
+        raise RuntimeError(
+            f"{joined_names} must be defined in the provided .env file: {env_load.path}"
+        )
+    raise RuntimeError(f"{joined_names} is not set. Add one of them to the provided .env file.")
+
+
 def require_openrouter_api_key() -> str:
     return require_env_var("OPENROUTER_API_KEY")
+
+
+def require_gemini_api_key(env_load: Optional[EnvLoadResult] = None) -> str:
+    return require_any_env_var(("GEMINI_API_KEY", "GOOGLE_API_KEY"), env_load=env_load)
 
 
 def require_wandb_api_key() -> str:
@@ -351,6 +374,8 @@ def validate_required_env_vars(
             "OPENROUTER_API_KEY",
             env_load=env_load,
         )
+    if normalized_provider == "gemini":
+        validated["GEMINI_API_KEY"] = require_gemini_api_key(env_load=env_load)
     return validated
 
 
@@ -380,6 +405,13 @@ def initialize_provider_resources(
     }
     if normalized_provider == "openrouter":
         resources["client"] = create_openrouter_client()
+        return resources
+    if normalized_provider == "gemini":
+        from gemini_inference import create_gemini_client
+
+        resources["client"] = create_gemini_client(
+            api_key=require_gemini_api_key(),
+        )
         return resources
 
     if normalized_provider == "sam3":
@@ -481,6 +513,9 @@ def run_inference_on_image(
             sam3_runtime=sam3_runtime,
             conf_threshold=conf_threshold,
         )
+
+    if normalized_provider != "yoloe":
+        raise RuntimeError(f"Unsupported inference provider for counting: {normalized_provider}")
 
     if yoloe_runtime is None:
         raise RuntimeError("YOLOE inference requested without an initialized YOLOE runtime.")
@@ -655,7 +690,8 @@ def run_openrouter_inference_on_image(
     client: Optional[OpenAI] = None,
 ) -> Dict[str, Any]:
     model_config = infer_model_config(model_name)
-    resized_image = resize_preserving_aspect(pil_image, model_config.resize_long_edge)
+    resized_image = pil_image
+    # resized_image = resize_preserving_aspect(pil_image, model_config.resize_long_edge)
     prompt = build_detection_prompt(classes)
     response_format = build_detection_response_format(classes)
     image_data_url = pil_to_data_url(resized_image)
