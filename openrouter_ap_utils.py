@@ -370,6 +370,29 @@ def segmentation_to_coco_rle(
     }
 
 
+def validate_segmentation_image_size(
+    segmentation: Mapping[str, Any],
+    *,
+    image_height: int,
+    image_width: int,
+    context: str,
+) -> None:
+    size = segmentation.get("size")
+    if (
+        not isinstance(size, Sequence)
+        or len(size) != 2
+    ):
+        raise ValueError(f"{context} is missing a valid [height, width] size.")
+
+    actual_height = int(size[0])
+    actual_width = int(size[1])
+    if actual_height != image_height or actual_width != image_width:
+        raise ValueError(
+            f"{context} size [{actual_height}, {actual_width}] does not match "
+            f"image size [{image_height}, {image_width}]."
+        )
+
+
 def normalized_box_to_coco_bbox(
     box: Mapping[str, Any],
     image_size_wh: Tuple[int, int],
@@ -703,6 +726,12 @@ def yoloe_response_to_coco_predictions(
                         image_height=image_height,
                         image_width=image_width,
                     )
+                    validate_segmentation_image_size(
+                        segmentation,
+                        image_height=image_height,
+                        image_width=image_width,
+                        context="YOLOE segmentation",
+                    )
             predictions.append(
                 build_prediction_entry(
                     image_id=image_id,
@@ -921,6 +950,8 @@ def decode_prediction_mask(prediction: Mapping[str, Any]) -> Optional[np.ndarray
     segmentation = prediction.get("segmentation")
     if segmentation is None:
         return None
+    if not isinstance(segmentation, Mapping):
+        raise ValueError("Prediction segmentation must be a mapping.")
     decoded = mask_utils.decode(
         {
             "size": [int(segmentation["size"][0]), int(segmentation["size"][1])],
@@ -932,6 +963,50 @@ def decode_prediction_mask(prediction: Mapping[str, Any]) -> Optional[np.ndarray
     return np.asarray(decoded, dtype=bool)
 
 
+def build_visualization_issue(
+    *,
+    prediction: Optional[Mapping[str, Any]],
+    prediction_index: Optional[int],
+    code: str,
+    message: str,
+) -> Dict[str, Any]:
+    issue: Dict[str, Any] = {
+        "code": code,
+        "message": message,
+    }
+    if prediction_index is not None:
+        issue["prediction_index"] = int(prediction_index)
+    if prediction is not None and prediction.get("category_id") is not None:
+        issue["category_id"] = int(prediction["category_id"])
+    return issue
+
+
+def log_visualization_issues(
+    *,
+    image_id: int,
+    file_name: Any,
+    issues: Sequence[Mapping[str, Any]],
+    category_id_to_name: Mapping[int, str],
+) -> None:
+    image_label = f"image_id={image_id}"
+    if file_name:
+        image_label += f" file_name={file_name}"
+
+    for issue in issues:
+        category_text = ""
+        if issue.get("category_id") is not None:
+            category_id = int(issue["category_id"])
+            category_name = category_id_to_name.get(category_id, str(category_id))
+            category_text = f" category={category_name}"
+        prediction_text = ""
+        if issue.get("prediction_index") is not None:
+            prediction_text = f" prediction_index={int(issue['prediction_index'])}"
+        tqdm.write(
+            f"[warn] AP visualization issue for {image_label}{prediction_text}{category_text}: "
+            f"{issue['code']}: {issue['message']}"
+        )
+
+
 def render_and_save_ap_viz(
     *,
     pil_image: Image.Image,
@@ -939,16 +1014,34 @@ def render_and_save_ap_viz(
     category_id_to_name: Mapping[int, str],
     out_path: Union[Path, str],
     draw_labels: bool = True,
-) -> str:
+) -> Tuple[str, List[Dict[str, Any]]]:
     target_path = Path(out_path)
     target_path.parent.mkdir(parents=True, exist_ok=True)
 
     base = pil_image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     overlay_pixels = np.array(overlay, dtype=np.uint8)
+    expected_mask_shape = (base.height, base.width)
+    viz_issues: List[Dict[str, Any]] = []
 
     for index, prediction in enumerate(predictions):
-        mask = decode_prediction_mask(prediction)
+        try:
+            mask = decode_prediction_mask(prediction)
+            if mask is not None and mask.shape != expected_mask_shape:
+                raise ValueError(
+                    f"Decoded mask shape {list(mask.shape)} does not match "
+                    f"image shape {list(expected_mask_shape)}."
+                )
+        except Exception as exc:
+            viz_issues.append(
+                build_visualization_issue(
+                    prediction=prediction,
+                    prediction_index=index,
+                    code="invalid_visualization_mask",
+                    message=str(exc),
+                )
+            )
+            continue
         if mask is None:
             continue
         color = prediction_color(index)
@@ -975,7 +1068,7 @@ def render_and_save_ap_viz(
             draw.text(text_origin, label, fill=color + (255,))
 
     composited.convert("RGB").save(target_path)
-    return str(target_path)
+    return str(target_path), viz_issues
 
 
 def build_per_class_metrics(
@@ -1371,7 +1464,7 @@ def run_ap_evaluation(
             for image_record in selected_images:
                 current_image_id = int(image_record["id"])
                 current_predictions = predictions_by_image.get(current_image_id, [])
-                issues = issues_by_image.get(current_image_id, [])
+                image_issues = list(issues_by_image.get(current_image_id, []))
                 viz_path_str = None
                 viz_error = None
                 try:
@@ -1380,15 +1473,36 @@ def run_ap_evaluation(
                         f"{current_image_id}_"
                         f"{Path(str(image_record.get('file_name', 'image'))).name.replace('/', '_')}.png"
                     )
-                    viz_path_str = render_and_save_ap_viz(
+                    viz_path_str, viz_issues = render_and_save_ap_viz(
                         pil_image=pil_image,
                         predictions=current_predictions,
                         category_id_to_name=dataset.cat_id_to_name,
                         out_path=run_dir / "visualizations" / viz_name,
                     )
                     visualization_paths.append(Path(viz_path_str))
+                    if viz_issues:
+                        log_visualization_issues(
+                            image_id=current_image_id,
+                            file_name=image_record.get("file_name"),
+                            issues=viz_issues,
+                            category_id_to_name=dataset.cat_id_to_name,
+                        )
+                        image_issues.extend(viz_issues)
                 except Exception as exc:
                     viz_error = repr(exc)
+                    viz_issue = build_visualization_issue(
+                        prediction=None,
+                        prediction_index=None,
+                        code="invalid_visualization",
+                        message=str(exc),
+                    )
+                    image_issues.append(viz_issue)
+                    log_visualization_issues(
+                        image_id=current_image_id,
+                        file_name=image_record.get("file_name"),
+                        issues=[viz_issue],
+                        category_id_to_name=dataset.cat_id_to_name,
+                    )
                 row = {
                     "image_id": current_image_id,
                     "file_name": image_record.get("file_name"),
@@ -1397,7 +1511,7 @@ def run_ap_evaluation(
                     "num_segm_predictions": sum(
                         1 for prediction in current_predictions if prediction.get("segmentation") is not None
                     ),
-                    "num_issues": len(issues),
+                    "num_issues": len(image_issues),
                     "prediction_source": "file",
                     "viz_path": viz_path_str,
                     "viz_error": viz_error,
@@ -1407,7 +1521,7 @@ def run_ap_evaluation(
                     details_path,
                     {
                         **row,
-                        "issues": issues,
+                        "issues": image_issues,
                     },
                 )
         else:
@@ -1438,6 +1552,7 @@ def run_ap_evaluation(
                         yoloe_runtime=yoloe_runtime,
                     )
                     current_predictions = image_result["predictions"]
+                    image_issues = list(image_result["issues"])
                     all_predictions.extend(current_predictions)
                     viz_path_str = None
                     viz_error = None
@@ -1447,15 +1562,36 @@ def run_ap_evaluation(
                             f"{current_image_id}_"
                             f"{Path(str(image_record.get('file_name', 'image'))).name.replace('/', '_')}.png"
                         )
-                        viz_path_str = render_and_save_ap_viz(
+                        viz_path_str, viz_issues = render_and_save_ap_viz(
                             pil_image=pil_image,
                             predictions=current_predictions,
                             category_id_to_name=dataset.cat_id_to_name,
                             out_path=run_dir / "visualizations" / viz_name,
                         )
                         visualization_paths.append(Path(viz_path_str))
+                        if viz_issues:
+                            log_visualization_issues(
+                                image_id=current_image_id,
+                                file_name=image_record.get("file_name"),
+                                issues=viz_issues,
+                                category_id_to_name=dataset.cat_id_to_name,
+                            )
+                            image_issues.extend(viz_issues)
                     except Exception as exc:
                         viz_error = repr(exc)
+                        viz_issue = build_visualization_issue(
+                            prediction=None,
+                            prediction_index=None,
+                            code="invalid_visualization",
+                            message=str(exc),
+                        )
+                        image_issues.append(viz_issue)
+                        log_visualization_issues(
+                            image_id=current_image_id,
+                            file_name=image_record.get("file_name"),
+                            issues=[viz_issue],
+                            category_id_to_name=dataset.cat_id_to_name,
+                        )
                     row = {
                         "image_id": current_image_id,
                         "file_name": image_record.get("file_name"),
@@ -1464,7 +1600,7 @@ def run_ap_evaluation(
                         "num_segm_predictions": sum(
                             1 for prediction in current_predictions if prediction.get("segmentation") is not None
                         ),
-                        "num_issues": len(image_result["issues"]),
+                        "num_issues": len(image_issues),
                         "prediction_source": "live",
                         "viz_path": viz_path_str,
                         "viz_error": viz_error,
@@ -1476,7 +1612,7 @@ def run_ap_evaluation(
                             **row,
                             "img_path": image_result["image_path"],
                             "classes_for_prompt": list(image_result["classes_for_prompt"]),
-                            "issues": image_result["issues"],
+                            "issues": image_issues,
                             "response_text": image_result["response_text"],
                             "response_json": image_result["response_json"],
                             "input_wh": image_result["input_wh"],

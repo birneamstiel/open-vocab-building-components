@@ -111,6 +111,24 @@ def encode_binary_mask(mask: Any) -> dict[str, Any]:
     }
 
 
+def serialize_mask_polygon(mask_segment: Any) -> Optional[list[float]]:
+    if mask_segment is None:
+        return None
+
+    coordinates = getattr(mask_segment, "tolist", lambda: mask_segment)()
+    if not isinstance(coordinates, list) or not coordinates:
+        return None
+
+    flattened: list[float] = []
+    for point in coordinates:
+        if not isinstance(point, list) or len(point) != 2:
+            raise ValueError("YOLOE mask segment must contain [x, y] points.")
+        flattened.extend([float(point[0]), float(point[1])])
+    if len(flattened) < 6:
+        return None
+    return flattened
+
+
 def lookup_label(
     names: Any,
     class_id: int,
@@ -157,9 +175,7 @@ def serialize_yoloe_result(
     xyxy_values = boxes.xyxy.detach().cpu().tolist()
     confidence_values = boxes.conf.detach().cpu().tolist()
     class_id_values = boxes.cls.detach().cpu().tolist()
-    mask_values = None
-    if masks is not None and getattr(masks, "data", None) is not None:
-        mask_values = masks.data.detach().cpu().numpy()
+    mask_segments = list(getattr(masks, "xy", [])) if masks is not None else []
 
     for index, (xyxy, confidence, class_id) in enumerate(
         zip(
@@ -181,10 +197,10 @@ def serialize_yoloe_result(
         pred_scores.append(float(confidence))
         pred_labels.append(resolved_label)
 
-        mask_rle = None
-        if mask_values is not None and index < len(mask_values):
-            mask_rle = encode_binary_mask(mask_values[index] > 0.5)
-        pred_masks.append(mask_rle)
+        mask_polygon = None
+        if index < len(mask_segments):
+            mask_polygon = serialize_mask_polygon(mask_segments[index])
+        pred_masks.append(mask_polygon)
 
     return {
         "orig_img_h": orig_height,
