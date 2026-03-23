@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+.hf_cache
 
 # Python virtual environments and caches
 .venv/
