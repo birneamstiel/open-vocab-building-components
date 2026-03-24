@@ -14,26 +14,31 @@ import wandb
 from PIL import Image
 from tqdm import tqdm
 
+from openrouter_classification_inference import run_openrouter_classification_inference
 from openrouter_counting_utils import (
+    DEFAULT_REASONING_EFFORT,
+    VALID_REASONING_EFFORTS,
     append_jsonl,
+    create_openrouter_client,
     dataframe_to_wandb_table,
     load_env_file,
     log_wandb_metrics,
     log_wandb_output_artifact,
     make_run_dir,
     require_wandb_api_key,
+    resolve_effective_reasoning_effort,
     update_wandb_summary,
+    validate_required_env_vars,
     write_json,
 )
 from siglip2_inference import (
     DEFAULT_SIGLIP2_CACHE_DIR,
     DEFAULT_SIGLIP2_MODEL,
-    Siglip2Runtime,
     load_siglip2_runtime,
     run_siglip2_inference,
 )
 
-VALID_PROVIDERS = ("siglip2",)
+VALID_PROVIDERS = ("siglip2", "openrouter")
 LABEL_KEYS = ("name", "name_en")
 
 
@@ -263,7 +268,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--env-file",
         type=Path,
         required=True,
-        help="Path to a .env file containing WANDB_API_KEY and optional HF credentials.",
+        help=(
+            "Path to a .env file containing WANDB_API_KEY and any provider-specific "
+            "credentials such as OPENROUTER_API_KEY."
+        ),
     )
     parser.add_argument(
         "--wandb-project",
@@ -294,8 +302,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     shared.add_argument(
         "--model",
-        default=DEFAULT_SIGLIP2_MODEL,
-        help=f"Hugging Face model checkpoint. Default: {DEFAULT_SIGLIP2_MODEL}",
+        default=None,
+        help=(
+            "Model identifier for the selected provider. Defaults to "
+            f"{DEFAULT_SIGLIP2_MODEL} for SigLIP2. Required for OpenRouter."
+        ),
     )
     shared.add_argument(
         "--output-root",
@@ -310,7 +321,10 @@ def build_parser() -> argparse.ArgumentParser:
     shared.add_argument(
         "--cache-dir",
         default=DEFAULT_SIGLIP2_CACHE_DIR,
-        help=f"Writable cache directory for Hugging Face files. Default: {DEFAULT_SIGLIP2_CACHE_DIR}.",
+        help=(
+            "Writable cache directory for Hugging Face files. "
+            f"Default: {DEFAULT_SIGLIP2_CACHE_DIR}. Ignored for OpenRouter."
+        ),
     )
     shared.add_argument(
         "--label-key",
@@ -329,6 +343,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=5,
         help="Top-k threshold used for accuracy metrics and output previews. Default: 5.",
+    )
+    shared.add_argument(
+        "--reasoning-effort",
+        choices=VALID_REASONING_EFFORTS,
+        default=DEFAULT_REASONING_EFFORT,
+        help="OpenRouter reasoning effort. Ignored for SigLIP2 runs. Default: low.",
     )
 
     eval_one_parser = subparsers.add_parser(
@@ -369,6 +389,8 @@ def build_wandb_config(
     display_key: str,
     top_k: int,
     cache_dir: str,
+    reasoning_effort: Optional[str],
+    requested_prediction_count: Optional[int],
     image_name: Optional[str] = None,
     max_images: Optional[int] = None,
 ) -> dict[str, Any]:
@@ -384,10 +406,15 @@ def build_wandb_config(
         "label_key": label_key,
         "display_key": display_key,
         "top_k": top_k,
-        "cache_dir": str(Path(cache_dir).expanduser().resolve()),
         "output_root": str(output_root.expanduser().resolve()),
         "run_dir": str(run_dir),
     }
+    if provider == "siglip2":
+        config["cache_dir"] = str(Path(cache_dir).expanduser().resolve())
+    if reasoning_effort is not None:
+        config["reasoning_effort"] = reasoning_effort
+    if requested_prediction_count is not None:
+        config["requested_prediction_count"] = requested_prediction_count
     if image_name is not None:
         config["image_name"] = image_name
     if max_images is not None:
@@ -408,6 +435,8 @@ def create_classification_wandb_run(
     display_key: str,
     top_k: int,
     cache_dir: str,
+    reasoning_effort: Optional[str],
+    requested_prediction_count: Optional[int],
     image_name: Optional[str] = None,
     max_images: Optional[int] = None,
 ) -> Any:
@@ -435,22 +464,82 @@ def create_classification_wandb_run(
             display_key=display_key,
             top_k=top_k,
             cache_dir=cache_dir,
+            reasoning_effort=reasoning_effort,
+            requested_prediction_count=requested_prediction_count,
             image_name=image_name,
             max_images=max_images,
         ),
     )
 
 
-def initialize_provider_runtime(
+def resolve_effective_model_name(
+    *,
+    provider: str,
+    model_name: Optional[str],
+) -> str:
+    normalized_provider = normalize_provider(provider)
+    resolved_model_name = (model_name or "").strip()
+    if normalized_provider == "siglip2":
+        return resolved_model_name or DEFAULT_SIGLIP2_MODEL
+    if resolved_model_name:
+        return resolved_model_name
+    raise ValueError("--model is required when --provider openrouter.")
+
+
+def initialize_provider_resources(
     *,
     provider: str,
     model_name: str,
     cache_dir: str,
-) -> Siglip2Runtime:
+) -> dict[str, Any]:
     normalized_provider = normalize_provider(provider)
-    if normalized_provider != "siglip2":
-        raise RuntimeError(f"Unsupported provider: {normalized_provider}")
-    return load_siglip2_runtime(model_name=model_name, cache_dir=cache_dir)
+    resources: dict[str, Any] = {
+        "provider": normalized_provider,
+        "siglip2_runtime": None,
+        "client": None,
+    }
+    if normalized_provider == "siglip2":
+        resources["siglip2_runtime"] = load_siglip2_runtime(
+            model_name=model_name,
+            cache_dir=cache_dir,
+        )
+        return resources
+    if normalized_provider == "openrouter":
+        resources["client"] = create_openrouter_client()
+        return resources
+    raise RuntimeError(f"Unsupported provider: {normalized_provider}")
+
+
+def run_classification_inference(
+    *,
+    provider_resources: Mapping[str, Any],
+    provider: str,
+    model_name: str,
+    pil_image: Image.Image,
+    candidate_labels: list[str],
+    top_k: int,
+    reasoning_effort: Optional[str],
+) -> dict[str, Any]:
+    normalized_provider = normalize_provider(provider)
+    if normalized_provider == "siglip2":
+        runtime = provider_resources.get("siglip2_runtime")
+        if runtime is None:
+            raise RuntimeError("SigLIP2 inference requested without an initialized runtime.")
+        return run_siglip2_inference(
+            runtime=runtime,
+            image=pil_image,
+            candidate_labels=candidate_labels,
+        )
+    if normalized_provider == "openrouter":
+        return run_openrouter_classification_inference(
+            image=pil_image,
+            candidate_labels=candidate_labels,
+            model_name=model_name,
+            top_k=top_k,
+            reasoning_effort=reasoning_effort or DEFAULT_REASONING_EFFORT,
+            client=provider_resources.get("client"),
+        )
+    raise RuntimeError(f"Unsupported provider: {normalized_provider}")
 
 
 def normalize_predictions(
@@ -482,10 +571,11 @@ def evaluate_image_record(
     *,
     record: ClassificationImageRecord,
     dataset: ClassificationDataset,
-    runtime: Siglip2Runtime,
+    provider_resources: Mapping[str, Any],
     provider: str,
     model_name: str,
     top_k: int,
+    reasoning_effort: Optional[str],
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "image_name": record.image_name,
@@ -515,10 +605,14 @@ def evaluate_image_record(
 
     try:
         pil_image = load_pil_image(record.image_path)
-        inference = run_siglip2_inference(
-            runtime=runtime,
-            image=pil_image,
+        inference = run_classification_inference(
+            provider_resources=provider_resources,
+            provider=provider,
+            model_name=model_name,
+            pil_image=pil_image,
             candidate_labels=dataset.catalog.candidate_labels,
+            top_k=top_k,
+            reasoning_effort=reasoning_effort,
         )
         predictions = normalize_predictions(inference["predictions"], dataset.catalog)
         effective_top_k = min(max(1, top_k), len(predictions)) if predictions else max(1, top_k)
@@ -530,7 +624,7 @@ def evaluate_image_record(
             None,
         )
 
-        return {
+        response_payload = {
             **result,
             "status": "ok",
             "error": None,
@@ -548,6 +642,12 @@ def evaluate_image_record(
             "topk_predictions": topk_predictions,
             "predictions": predictions,
         }
+        if provider == "openrouter":
+            response_payload["requested_prediction_count"] = inference.get(
+                "requested_prediction_count"
+            )
+            response_payload["provider_response_json"] = inference.get("response_json")
+        return response_payload
     except Exception as exc:
         return {
             **result,
@@ -761,10 +861,17 @@ def run_evaluation(
     run_name: Optional[str],
     label_key: str,
     display_key: str,
+    reasoning_effort: Optional[str],
     image_name: Optional[str] = None,
     max_images: Optional[int] = None,
 ) -> dict[str, Any]:
-    run_dir = make_run_dir(output_root, run_name=run_name)
+    run_dir = make_run_dir(
+        output_root,
+        run_name=run_name or model_name.replace("/", "__"),
+    )
+    requested_prediction_count = (
+        min(max(1, top_k), dataset.num_classes) if provider == "openrouter" else None
+    )
     config_payload = build_wandb_config(
         command_mode=command_mode,
         dataset=dataset,
@@ -776,6 +883,8 @@ def run_evaluation(
         display_key=display_key,
         top_k=top_k,
         cache_dir=cache_dir,
+        reasoning_effort=reasoning_effort,
+        requested_prediction_count=requested_prediction_count,
         image_name=image_name,
         max_images=max_images,
     )
@@ -793,13 +902,15 @@ def run_evaluation(
         display_key=display_key,
         top_k=top_k,
         cache_dir=cache_dir,
+        reasoning_effort=reasoning_effort,
+        requested_prediction_count=requested_prediction_count,
         image_name=image_name,
         max_images=max_images,
     )
     update_wandb_summary(wandb_run, {"status": "running"})
 
     try:
-        runtime = initialize_provider_runtime(
+        provider_resources = initialize_provider_resources(
             provider=provider,
             model_name=model_name,
             cache_dir=cache_dir,
@@ -816,10 +927,11 @@ def run_evaluation(
             result = evaluate_image_record(
                 record=record,
                 dataset=dataset,
-                runtime=runtime,
+                provider_resources=provider_resources,
                 provider=provider,
                 model_name=model_name,
                 top_k=top_k,
+                reasoning_effort=reasoning_effort,
             )
             results.append(result)
             if result["status"] == "ok":
@@ -927,9 +1039,16 @@ def main(argv: Optional[list[str]] = None) -> int:
         loaded_env = load_env_file(args.env_file)
         if loaded_env is not None:
             print(f"Loaded environment variables from {loaded_env.path}")
-        require_wandb_api_key()
-
         provider = normalize_provider(args.provider)
+        validate_required_env_vars(normalized_provider=provider, env_load=loaded_env)
+        effective_reasoning_effort = resolve_effective_reasoning_effort(
+            provider,
+            args.reasoning_effort,
+        )
+        effective_model_name = resolve_effective_model_name(
+            provider=provider,
+            model_name=args.model,
+        )
         wandb_project = args.wandb_project.strip()
         if not wandb_project:
             parser.error("--wandb-project must not be empty.")
@@ -957,7 +1076,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 records=[record],
                 command_mode="eval-one",
                 provider=provider,
-                model_name=args.model,
+                model_name=effective_model_name,
                 cache_dir=args.cache_dir,
                 top_k=args.top_k,
                 wandb_project=wandb_project,
@@ -965,6 +1084,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 run_name=args.run_name,
                 label_key=args.label_key,
                 display_key=args.display_key,
+                reasoning_effort=effective_reasoning_effort,
                 image_name=args.image_name,
             )
             print_single_result(result)
@@ -979,7 +1099,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             records=records,
             command_mode="eval-all",
             provider=provider,
-            model_name=args.model,
+            model_name=effective_model_name,
             cache_dir=args.cache_dir,
             top_k=args.top_k,
             wandb_project=wandb_project,
@@ -987,6 +1107,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             run_name=args.run_name,
             label_key=args.label_key,
             display_key=args.display_key,
+            reasoning_effort=effective_reasoning_effort,
             max_images=args.max_images,
         )
         print_dataset_result(result)

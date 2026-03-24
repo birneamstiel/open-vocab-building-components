@@ -58,6 +58,9 @@ Dataset runs log:
 - core local output files as W&B artifacts
 
 ### Zero-shot classification
+`--provider siglip2` uses the local Hugging Face pipeline and falls back to `google/siglip2-so400m-patch14-384` when `--model` is omitted.
+`--provider openrouter` requires both `OPENROUTER_API_KEY` in the `.env` file and an explicit `--model`.
+
 ```
 uv run python zero_shot_classification.py eval-one \
   --env-file .env.local \
@@ -81,4 +84,18 @@ uv run python zero_shot_classification.py eval-all \
   --output-root runs \
   --top-k 5 \
   --max-images 10
+```
+
+```
+uv run python zero_shot_classification.py eval-one \
+  --env-file .env.local \
+  --wandb-project long-tail-open-vocabulary-classification \
+  --provider openrouter \
+  --classes-json "evaluation_dataset/UC4/uc4_classes.json" \
+  --images-json "evaluation_dataset/UC4/uc4_images.json" \
+  --model openai/gpt-4o \
+  --reasoning-effort low \
+  --output-root runs \
+  --top-k 5 \
+  --image-name "8df2f85f-eddb-4a6a-9393-1ca58a5747b3.jpg"
 ```

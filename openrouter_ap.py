@@ -201,7 +201,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         provider = normalize_provider(args.provider)
         needs_live_inference = args.predictions_json is None
         validation_provider = provider if needs_live_inference else "sam3"
-        validate_required_env_vars(provider=validation_provider, env_load=loaded_env)
+        validate_required_env_vars(normalized_provider=validation_provider, env_load=loaded_env)
 
         model_name = args.model
         resources = {

@@ -262,11 +262,11 @@ def normalize_reasoning_effort(reasoning_effort: Optional[str] = None) -> str:
 
 
 def resolve_effective_reasoning_effort(
-    provider: str,
+    normalized_provider: str,
     reasoning_effort: Optional[str] = None,
 ) -> Optional[str]:
     normalized_effort = normalize_reasoning_effort(reasoning_effort)
-    if normalize_provider(provider) != "openrouter":
+    if normalized_provider != "openrouter":
         return None
     return normalized_effort
 
@@ -358,7 +358,7 @@ def require_wandb_api_key() -> str:
 
 
 def validate_required_env_vars(
-    provider: str,
+    normalized_provider: str,
     env_load: Optional[EnvLoadResult],
 ) -> Dict[str, str]:
     if env_load is None:
@@ -368,7 +368,6 @@ def validate_required_env_vars(
         key: require_env_var(key, env_load=env_load)
         for key in WANDB_REQUIRED_ENV_VARS
     }
-    normalized_provider = normalize_provider(provider)
     if normalized_provider == "openrouter":
         validated["OPENROUTER_API_KEY"] = require_env_var(
             "OPENROUTER_API_KEY",

@@ -208,7 +208,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         if not wandb_project:
             parser.error("--wandb-project must not be empty.")
         provider = normalize_provider(args.provider)
-        validate_required_env_vars(provider=provider, env_load=loaded_env)
+        validate_required_env_vars(normalized_provider=provider, env_load=loaded_env)
         model_name = args.model
         if provider == "openrouter" and not model_name:
             parser.error("--model is required when --provider openrouter.")
