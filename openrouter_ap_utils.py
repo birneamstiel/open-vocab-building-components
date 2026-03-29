@@ -59,6 +59,13 @@ COCO_STAT_INDEX = {
     "AR_10": 7,
     "AR_100": 8,
 }
+ILR_PER_IMAGE_COLUMNS = (
+    "num_gt_classes",
+    "num_pred_classes_ilr",
+    "num_recovered_gt_classes",
+    "image_level_recall",
+    "image_level_recall_threshold",
+)
 
 
 def normalize_iou_types(iou_type: Union[str, Sequence[str]]) -> List[str]:
@@ -1157,6 +1164,133 @@ def build_zero_hit_class_rate_metrics(
     }
 
 
+def validate_probability_threshold(value: float, *, name: str) -> float:
+    normalized = float(value)
+    if not 0.0 <= normalized <= 1.0:
+        raise ValueError(f"{name} must be within [0.0, 1.0].")
+    return normalized
+
+
+def resolve_image_level_recall_threshold(
+    *,
+    image_level_recall_threshold: Optional[float],
+    conf_threshold: Optional[float],
+) -> float:
+    if image_level_recall_threshold is not None:
+        return validate_probability_threshold(
+            image_level_recall_threshold,
+            name="image_level_recall_threshold",
+        )
+    if conf_threshold is not None:
+        return validate_probability_threshold(
+            conf_threshold,
+            name="conf_threshold",
+        )
+    return 0.0
+
+
+def ground_truth_class_ids_for_image(dataset: CocoDataset, image_id: int) -> List[int]:
+    category_ids = {
+        int(annotation["category_id"])
+        for annotation in dataset.ann_by_image_id.get(int(image_id), [])
+        if int(annotation["category_id"]) in dataset.cat_id_to_name
+    }
+    return sorted(category_ids)
+
+
+def predicted_class_ids_for_image(
+    predictions: Sequence[Mapping[str, Any]],
+    *,
+    score_threshold: float,
+) -> List[int]:
+    category_ids = {
+        int(prediction["category_id"])
+        for prediction in predictions
+        if float(prediction["score"]) >= score_threshold
+    }
+    return sorted(category_ids)
+
+
+def build_image_level_recall_details(
+    *,
+    dataset: CocoDataset,
+    image_id: int,
+    predictions: Sequence[Mapping[str, Any]],
+    score_threshold: float,
+) -> Dict[str, Any]:
+    gt_class_ids = ground_truth_class_ids_for_image(dataset, image_id)
+    pred_class_ids = predicted_class_ids_for_image(
+        predictions,
+        score_threshold=score_threshold,
+    )
+    recovered_class_ids = sorted(set(gt_class_ids).intersection(pred_class_ids))
+    num_gt_classes = len(gt_class_ids)
+    image_level_recall = None
+    if num_gt_classes > 0:
+        image_level_recall = len(recovered_class_ids) / num_gt_classes
+
+    def category_names(category_ids: Sequence[int]) -> List[str]:
+        return [dataset.cat_id_to_name.get(int(category_id), str(category_id)) for category_id in category_ids]
+
+    return {
+        "num_gt_classes": num_gt_classes,
+        "num_pred_classes_ilr": len(pred_class_ids),
+        "num_recovered_gt_classes": len(recovered_class_ids),
+        "image_level_recall": image_level_recall,
+        "image_level_recall_threshold": score_threshold,
+        "gt_class_ids": gt_class_ids,
+        "pred_class_ids_ilr": pred_class_ids,
+        "recovered_class_ids": recovered_class_ids,
+        "gt_class_names": category_names(gt_class_ids),
+        "pred_class_names_ilr": category_names(pred_class_ids),
+        "recovered_class_names": category_names(recovered_class_ids),
+    }
+
+
+def build_image_level_recall_summary(
+    per_image_rows: Sequence[Mapping[str, Any]],
+    *,
+    score_threshold: float,
+) -> Dict[str, Any]:
+    evaluated_rows = [
+        row for row in per_image_rows
+        if row.get("image_level_recall") is not None
+    ]
+    num_images = len(per_image_rows)
+    num_images_with_gt_classes = len(evaluated_rows)
+    if num_images_with_gt_classes == 0:
+        return {
+            "threshold": score_threshold,
+            "mean": None,
+            "num_images": num_images,
+            "num_images_with_gt_classes": 0,
+            "mean_num_gt_classes": None,
+            "mean_num_pred_classes": None,
+            "mean_num_recovered_gt_classes": None,
+            "fully_recalled_images": 0,
+            "fully_recalled_image_rate": None,
+        }
+
+    def mean_value(key: str) -> float:
+        values = [float(row[key]) for row in evaluated_rows]
+        return float(sum(values) / len(values))
+
+    fully_recalled_images = int(
+        sum(np.isclose(float(row["image_level_recall"]), 1.0) for row in evaluated_rows)
+    )
+    return {
+        "threshold": score_threshold,
+        "mean": mean_value("image_level_recall"),
+        "num_images": num_images,
+        "num_images_with_gt_classes": num_images_with_gt_classes,
+        "mean_num_gt_classes": mean_value("num_gt_classes"),
+        "mean_num_pred_classes": mean_value("num_pred_classes_ilr"),
+        "mean_num_recovered_gt_classes": mean_value("num_recovered_gt_classes"),
+        "fully_recalled_images": fully_recalled_images,
+        "fully_recalled_image_rate": fully_recalled_images / num_images_with_gt_classes,
+    }
+
+
 def build_run_payload(
     *,
     dataset: CocoDataset,
@@ -1170,6 +1304,7 @@ def build_run_payload(
     category_ids: Sequence[int],
     requested_iou_types: Sequence[str],
     conf_threshold: Optional[float],
+    image_level_recall_threshold: float,
     reasoning_effort_requested: Optional[str],
     reasoning_effort_used: Optional[str],
     predictions_json: Optional[Union[Path, str]],
@@ -1195,6 +1330,7 @@ def build_run_payload(
         "image_ids": [int(image_id) for image_id in image_ids],
         "category_ids": [int(category_id) for category_id in category_ids],
         "conf_threshold": conf_threshold,
+        "image_level_recall_threshold": image_level_recall_threshold,
         "reasoning_effort_requested": reasoning_effort_requested,
         "reasoning_effort_used": reasoning_effort_used,
     }
@@ -1215,6 +1351,7 @@ def create_ap_wandb_run(
     command_mode: str,
     classes_mode: str,
     conf_threshold: Optional[float],
+    image_level_recall_threshold: float,
     max_images: Optional[int],
     image_name: Optional[str],
     requested_iou_types: Sequence[str],
@@ -1240,6 +1377,7 @@ def create_ap_wandb_run(
     wandb_run.config.update(
         {
             "iou_type": list(requested_iou_types),
+            "image_level_recall_threshold": image_level_recall_threshold,
             "predictions_json": str(Path(predictions_json).expanduser().resolve())
             if predictions_json is not None
             else None,
@@ -1411,6 +1549,7 @@ def run_ap_evaluation(
     classes_mode: str,
     run_name: Optional[str] = None,
     conf_threshold: Optional[float] = None,
+    image_level_recall_threshold: Optional[float] = None,
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     predictions_json: Optional[Union[Path, str]] = None,
     max_images: Optional[int] = None,
@@ -1428,6 +1567,10 @@ def run_ap_evaluation(
     effective_reasoning_effort = resolve_effective_reasoning_effort(
         normalized_provider,
         requested_reasoning_effort,
+    )
+    resolved_image_level_recall_threshold = resolve_image_level_recall_threshold(
+        image_level_recall_threshold=image_level_recall_threshold,
+        conf_threshold=conf_threshold,
     )
     if normalized_provider == "gemini":
         effective_reasoning_effort = resolve_gemini_reasoning_effort(
@@ -1466,6 +1609,7 @@ def run_ap_evaluation(
         command_mode=command_mode,
         classes_mode=normalized_classes_mode,
         conf_threshold=conf_threshold,
+        image_level_recall_threshold=resolved_image_level_recall_threshold,
         max_images=max_images,
         image_name=image_name,
         requested_iou_types=normalized_iou_types,
@@ -1535,6 +1679,12 @@ def run_ap_evaluation(
                         issues=[viz_issue],
                         category_id_to_name=dataset.cat_id_to_name,
                     )
+                image_level_recall_details = build_image_level_recall_details(
+                    dataset=dataset,
+                    image_id=current_image_id,
+                    predictions=current_predictions,
+                    score_threshold=resolved_image_level_recall_threshold,
+                )
                 row = {
                     "image_id": current_image_id,
                     "file_name": image_record.get("file_name"),
@@ -1548,11 +1698,21 @@ def run_ap_evaluation(
                     "viz_path": viz_path_str,
                     "viz_error": viz_error,
                 }
+                row.update({
+                    key: image_level_recall_details[key]
+                    for key in ILR_PER_IMAGE_COLUMNS
+                })
                 per_image_rows.append(row)
                 append_jsonl(
                     details_path,
                     {
                         **row,
+                        "gt_class_ids": image_level_recall_details["gt_class_ids"],
+                        "pred_class_ids_ilr": image_level_recall_details["pred_class_ids_ilr"],
+                        "recovered_class_ids": image_level_recall_details["recovered_class_ids"],
+                        "gt_class_names": image_level_recall_details["gt_class_names"],
+                        "pred_class_names_ilr": image_level_recall_details["pred_class_names_ilr"],
+                        "recovered_class_names": image_level_recall_details["recovered_class_names"],
                         "issues": image_issues,
                     },
                 )
@@ -1624,6 +1784,12 @@ def run_ap_evaluation(
                             issues=[viz_issue],
                             category_id_to_name=dataset.cat_id_to_name,
                         )
+                    image_level_recall_details = build_image_level_recall_details(
+                        dataset=dataset,
+                        image_id=current_image_id,
+                        predictions=current_predictions,
+                        score_threshold=resolved_image_level_recall_threshold,
+                    )
                     row = {
                         "image_id": current_image_id,
                         "file_name": image_record.get("file_name"),
@@ -1637,6 +1803,10 @@ def run_ap_evaluation(
                         "viz_path": viz_path_str,
                         "viz_error": viz_error,
                     }
+                    row.update({
+                        key: image_level_recall_details[key]
+                        for key in ILR_PER_IMAGE_COLUMNS
+                    })
                     per_image_rows.append(row)
                     append_jsonl(
                         details_path,
@@ -1650,6 +1820,12 @@ def run_ap_evaluation(
                             "input_wh": image_result["input_wh"],
                             "viz_path": viz_path_str,
                             "viz_error": viz_error,
+                            "gt_class_ids": image_level_recall_details["gt_class_ids"],
+                            "pred_class_ids_ilr": image_level_recall_details["pred_class_ids_ilr"],
+                            "recovered_class_ids": image_level_recall_details["recovered_class_ids"],
+                            "gt_class_names": image_level_recall_details["gt_class_names"],
+                            "pred_class_names_ilr": image_level_recall_details["pred_class_names_ilr"],
+                            "recovered_class_names": image_level_recall_details["recovered_class_names"],
                         },
                     )
                     log_wandb_metrics(
@@ -1658,11 +1834,18 @@ def run_ap_evaluation(
                             "images_processed": step_index,
                             "num_predictions": row["num_predictions"],
                             "num_segm_predictions": row["num_segm_predictions"],
+                            "image_level_recall": row["image_level_recall"],
                         },
                         prefix="per_image",
                         step=step_index,
                     )
                 except FileNotFoundError as exc:
+                    image_level_recall_details = build_image_level_recall_details(
+                        dataset=dataset,
+                        image_id=current_image_id,
+                        predictions=[],
+                        score_threshold=resolved_image_level_recall_threshold,
+                    )
                     row = {
                         "image_id": current_image_id,
                         "file_name": image_record.get("file_name"),
@@ -1673,11 +1856,32 @@ def run_ap_evaluation(
                         "prediction_source": "live",
                         "error": str(exc),
                     }
+                    row.update({
+                        key: image_level_recall_details[key]
+                        for key in ILR_PER_IMAGE_COLUMNS
+                    })
                     per_image_rows.append(row)
-                    append_jsonl(details_path, row)
+                    append_jsonl(
+                        details_path,
+                        {
+                            **row,
+                            "gt_class_ids": image_level_recall_details["gt_class_ids"],
+                            "pred_class_ids_ilr": image_level_recall_details["pred_class_ids_ilr"],
+                            "recovered_class_ids": image_level_recall_details["recovered_class_ids"],
+                            "gt_class_names": image_level_recall_details["gt_class_names"],
+                            "pred_class_names_ilr": image_level_recall_details["pred_class_names_ilr"],
+                            "recovered_class_names": image_level_recall_details["recovered_class_names"],
+                        },
+                    )
                 except Exception as exc:
                     if len(selected_images) == 1:
                         raise
+                    image_level_recall_details = build_image_level_recall_details(
+                        dataset=dataset,
+                        image_id=current_image_id,
+                        predictions=[],
+                        score_threshold=resolved_image_level_recall_threshold,
+                    )
                     row = {
                         "image_id": current_image_id,
                         "file_name": image_record.get("file_name"),
@@ -1688,8 +1892,23 @@ def run_ap_evaluation(
                         "prediction_source": "live",
                         "error": repr(exc),
                     }
+                    row.update({
+                        key: image_level_recall_details[key]
+                        for key in ILR_PER_IMAGE_COLUMNS
+                    })
                     per_image_rows.append(row)
-                    append_jsonl(details_path, row)
+                    append_jsonl(
+                        details_path,
+                        {
+                            **row,
+                            "gt_class_ids": image_level_recall_details["gt_class_ids"],
+                            "pred_class_ids_ilr": image_level_recall_details["pred_class_ids_ilr"],
+                            "recovered_class_ids": image_level_recall_details["recovered_class_ids"],
+                            "gt_class_names": image_level_recall_details["gt_class_names"],
+                            "pred_class_names_ilr": image_level_recall_details["pred_class_names_ilr"],
+                            "recovered_class_names": image_level_recall_details["recovered_class_names"],
+                        },
+                    )
 
         per_image_df = pd.DataFrame(per_image_rows)
         if not per_image_df.empty:
@@ -1703,6 +1922,10 @@ def run_ap_evaluation(
             "num_images": len(selected_image_ids),
             "num_categories": len(category_ids),
             "iou_type": list(normalized_iou_types),
+            "image_level_recall": build_image_level_recall_summary(
+                per_image_rows,
+                score_threshold=resolved_image_level_recall_threshold,
+            ),
         }
         for iou_type in VALID_IOU_TYPES:
             if iou_type in normalized_iou_types:
@@ -1744,6 +1967,7 @@ def run_ap_evaluation(
             category_ids=category_ids,
             requested_iou_types=normalized_iou_types,
             conf_threshold=conf_threshold,
+            image_level_recall_threshold=resolved_image_level_recall_threshold,
             reasoning_effort_requested=requested_reasoning_effort,
             reasoning_effort_used=effective_reasoning_effort,
             predictions_json=predictions_json,
@@ -1760,6 +1984,16 @@ def run_ap_evaluation(
                 "num_images": summary_payload["num_images"],
                 "num_categories": summary_payload["num_categories"],
             },
+        )
+        log_wandb_metrics(
+            wandb_run,
+            summary_payload["image_level_recall"],
+            prefix="image_level_recall",
+        )
+        update_wandb_summary(
+            wandb_run,
+            summary_payload["image_level_recall"],
+            prefix="image_level_recall",
         )
         for iou_type in normalized_iou_types:
             if summary_payload.get(iou_type):
@@ -1810,6 +2044,7 @@ def eval_one_image_ap(
     classes_mode: str,
     run_name: Optional[str] = None,
     conf_threshold: Optional[float] = None,
+    image_level_recall_threshold: Optional[float] = None,
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     provider: str = "openrouter",
     requested_iou_types: Sequence[str] = VALID_IOU_TYPES,
@@ -1830,6 +2065,7 @@ def eval_one_image_ap(
         classes_mode=classes_mode,
         run_name=run_name,
         conf_threshold=conf_threshold,
+        image_level_recall_threshold=image_level_recall_threshold,
         reasoning_effort=reasoning_effort,
         predictions_json=predictions_json,
         image_name=image_name,
@@ -1851,6 +2087,7 @@ def eval_all_images_ap(
     run_name: Optional[str] = None,
     max_images: Optional[int] = None,
     conf_threshold: Optional[float] = None,
+    image_level_recall_threshold: Optional[float] = None,
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     provider: str = "openrouter",
     requested_iou_types: Sequence[str] = VALID_IOU_TYPES,
@@ -1872,6 +2109,7 @@ def eval_all_images_ap(
         run_name=run_name,
         max_images=max_images,
         conf_threshold=conf_threshold,
+        image_level_recall_threshold=image_level_recall_threshold,
         reasoning_effort=reasoning_effort,
         predictions_json=predictions_json,
         client=client,

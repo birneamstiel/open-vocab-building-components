@@ -98,6 +98,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional provider confidence threshold used during live inference.",
     )
     shared.add_argument(
+        "--image-level-recall-threshold",
+        type=float,
+        default=None,
+        help=(
+            "Optional score threshold used when computing image-level recall. "
+            "Defaults to --conf-threshold when set, otherwise 0.0."
+        ),
+    )
+    shared.add_argument(
         "--reasoning-effort",
         choices=VALID_REASONING_EFFORTS,
         default=DEFAULT_REASONING_EFFORT,
@@ -152,6 +161,13 @@ def print_ap_result(result: dict) -> None:
     if result.get("run_dir"):
         print(f"Run directory: {result['run_dir']}")
 
+    image_level_recall = summary.get("image_level_recall")
+    if isinstance(image_level_recall, dict):
+        ilr_value = image_level_recall.get("mean")
+        ilr_threshold = image_level_recall.get("threshold")
+        if ilr_value is not None and ilr_threshold is not None:
+            print(f"Image-level recall: {float(ilr_value):.4f} @ threshold {float(ilr_threshold):.3f}")
+
     print("Summary:")
     print(json.dumps(summary, indent=2))
 
@@ -198,6 +214,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         wandb_project = args.wandb_project.strip()
         if not wandb_project:
             parser.error("--wandb-project must not be empty.")
+        if args.image_level_recall_threshold is not None:
+            if not 0.0 <= float(args.image_level_recall_threshold) <= 1.0:
+                parser.error("--image-level-recall-threshold must be within [0.0, 1.0].")
         provider = normalize_provider(args.provider)
         needs_live_inference = args.predictions_json is None
         validation_provider = provider if needs_live_inference else "sam3"
@@ -252,6 +271,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 run_name=args.run_name,
                 classes_mode=args.classes_mode,
                 conf_threshold=args.conf_threshold,
+                image_level_recall_threshold=args.image_level_recall_threshold,
                 reasoning_effort=args.reasoning_effort,
                 provider=provider,
                 requested_iou_types=requested_iou_types,
@@ -273,6 +293,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             classes_mode=args.classes_mode,
             max_images=args.max_images,
             conf_threshold=args.conf_threshold,
+            image_level_recall_threshold=args.image_level_recall_threshold,
             reasoning_effort=args.reasoning_effort,
             provider=provider,
             requested_iou_types=requested_iou_types,
