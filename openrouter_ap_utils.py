@@ -1125,6 +1125,38 @@ def build_per_class_metrics(
     return dataframe
 
 
+def build_zero_hit_class_rate_metrics(
+    per_class_df: pd.DataFrame,
+    *,
+    iou_type: str,
+) -> Dict[str, Optional[float]]:
+    ap50_column = f"{iou_type}_AP50"
+    if ap50_column not in per_class_df.columns:
+        raise ValueError(f"Per-class metrics are missing the required column: {ap50_column}")
+
+    evaluated_rows = per_class_df.loc[
+        pd.to_numeric(per_class_df.get("num_gt_instances"), errors="coerce").fillna(0) > 0
+    ]
+    total_classes = int(len(evaluated_rows))
+    if total_classes == 0:
+        return {
+            "zero_hit_class_rate_50": None,
+            "zero_hit_classes_50": 0,
+            "hit_classes_50": 0,
+            "evaluated_classes_50": 0,
+        }
+
+    ap50_values = pd.to_numeric(evaluated_rows[ap50_column], errors="coerce").fillna(0.0)
+    zero_hit_classes = int(np.isclose(ap50_values, 0.0).sum())
+    hit_classes = total_classes - zero_hit_classes
+    return {
+        "zero_hit_class_rate_50": zero_hit_classes / total_classes,
+        "zero_hit_classes_50": zero_hit_classes,
+        "hit_classes_50": hit_classes,
+        "evaluated_classes_50": total_classes,
+    }
+
+
 def build_run_payload(
     *,
     dataset: CocoDataset,
@@ -1692,6 +1724,11 @@ def run_ap_evaluation(
             all_predictions=all_predictions,
             requested_iou_types=normalized_iou_types,
         )
+        for iou_type in normalized_iou_types:
+            if summary_payload.get(iou_type) is not None:
+                summary_payload[iou_type].update(
+                    build_zero_hit_class_rate_metrics(per_class_df, iou_type=iou_type)
+                )
         per_class_df.to_csv(per_class_path, index=False)
         write_json(summary_path, summary_payload)
 

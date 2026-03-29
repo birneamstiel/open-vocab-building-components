@@ -627,7 +627,7 @@ def build_detection_response_format(classes: Sequence[str]) -> Dict[str, Any]:
 def build_detection_prompt(classes: Sequence[str]) -> str:
     class_list = ", ".join(classes)
     return (
-        "Carefully examine this image and detect all visible object instances, including small, "
+        "You are assisting in counting building construction products. Carefully examine this image and detect all visible object instances, including small, "
         "distant, or partially visible ones.\n\n"
         "Requirements:\n"
         "- Use only the valid object classes listed below.\n"
@@ -766,7 +766,7 @@ def evaluate_counts(
     rows = []
     abs_errors = []
     squared_errors = []
-    abs_relative_errors = []
+    relative_errors = []
     squared_relative_errors = []
     for class_name in eval_classes:
         gt_value = int(gt_counts.get(class_name, 0))
@@ -774,15 +774,15 @@ def evaluate_counts(
         signed_error = pred_value - gt_value
         abs_error = abs(signed_error)
         squared_error = signed_error ** 2
-        abs_relative_error = None
+        relative_error = None
         squared_relative_error = None
         if gt_value > 0:
-            abs_relative_error = abs_error / gt_value
+            relative_error = abs_error / gt_value
             squared_relative_error = squared_error / gt_value
         abs_errors.append(abs_error)
         squared_errors.append(squared_error)
-        if abs_relative_error is not None:
-            abs_relative_errors.append(abs_relative_error)
+        if relative_error is not None:
+            relative_errors.append(relative_error)
         if squared_relative_error is not None:
             squared_relative_errors.append(squared_relative_error)
         rows.append(
@@ -793,7 +793,7 @@ def evaluate_counts(
                 "signed_error": signed_error,
                 "abs_error": abs_error,
                 "squared_error": squared_error,
-                "abs_relative_error": abs_relative_error,
+                "relative_error": relative_error,
                 "squared_relative_error": squared_relative_error,
             }
         )
@@ -807,7 +807,7 @@ def evaluate_counts(
             "signed_error",
             "abs_error",
             "squared_error",
-            "abs_relative_error",
+            "relative_error",
             "squared_relative_error",
         ],
     )
@@ -815,7 +815,7 @@ def evaluate_counts(
         dataframe = dataframe.sort_values(["abs_error", "class"], ascending=[False, True])
 
     num_classes_eval = len(eval_classes)
-    num_relative_metric_classes = len(abs_relative_errors)
+    num_relative_metric_classes = len(relative_errors)
     total_gt = int(sum(gt_counts.values()))
     total_pred = int(sum(pred_counts.values()))
     summary = {
@@ -826,7 +826,7 @@ def evaluate_counts(
         "mae": float(sum(abs_errors) / max(1, num_classes_eval)),
         "rmse": float(math.sqrt(sum(squared_errors) / max(1, num_classes_eval))),
         "nae": (
-            float(sum(abs_relative_errors) / num_relative_metric_classes)
+            float(sum(relative_errors) / num_relative_metric_classes)
             if num_relative_metric_classes
             else 0.0
         ),
@@ -1440,6 +1440,7 @@ def eval_all_images(
     per_image_table = build_per_image_table()
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     details_path: Optional[Path] = None
+    summary_path = run_dir / "summary.json"
     normalized_classes_mode = normalize_classes_mode(classes_mode)
     normalized_provider = normalize_provider(provider)
     requested_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
@@ -1682,6 +1683,8 @@ def eval_all_images(
             per_class_df.to_csv(run_dir / "per_class_abs_error.csv", index=False)
 
         aggregate_summary = compute_dataset_aggregate_summary(summary_df)
+        if save:
+            write_json(summary_path, aggregate_summary)
         log_wandb_metrics(wandb_run, aggregate_summary, prefix="dataset")
         update_wandb_summary(wandb_run, {"status": "ok"})
         update_wandb_summary(wandb_run, aggregate_summary, prefix="dataset")
@@ -1694,6 +1697,7 @@ def eval_all_images(
             artifact_name=f"{run_dir.name}-outputs",
             include_paths=(
                 run_dir / "run.json",
+                summary_path,
                 run_dir / "per_image_details.jsonl",
                 run_dir / "summary.csv",
                 run_dir / "per_class_abs_error.csv",
