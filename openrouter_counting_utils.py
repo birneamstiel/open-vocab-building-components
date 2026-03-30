@@ -30,7 +30,9 @@ SYNCED_DATASET_ROOT = Path(
 SYNCED_DATASET_JSON_HINT = SYNCED_DATASET_ROOT / "annotations.json"
 VALID_CLASSES_MODES = ("present_only", "all", "evaluated_images")
 VALID_PROVIDERS = ("openrouter", "gemini", "sam3", "yoloe")
+VALID_COUNTING_MODES = ("detect_then_count", "direct_count")
 VALID_REASONING_EFFORTS = ("xhigh", "high", "medium", "low", "minimal", "none")
+DEFAULT_COUNTING_MODE = "detect_then_count"
 DEFAULT_REASONING_EFFORT = "low"
 WANDB_REQUIRED_ENV_VARS = ("WANDB_API_KEY",)
 
@@ -247,6 +249,45 @@ def normalize_provider(provider: str) -> str:
     raise ValueError(
         f"Unsupported provider '{provider}'. Choose from: {', '.join(VALID_PROVIDERS)}."
     )
+
+
+def normalize_counting_mode(counting_mode: Optional[str] = None) -> str:
+    if counting_mode is None:
+        return DEFAULT_COUNTING_MODE
+    normalized = counting_mode.strip().lower()
+    aliases = {
+        "detect": "detect_then_count",
+        "detection": "detect_then_count",
+        "boxes": "detect_then_count",
+        "direct": "direct_count",
+        "count": "direct_count",
+        "counts": "direct_count",
+    }
+    resolved = aliases.get(normalized, normalized)
+    if resolved in VALID_COUNTING_MODES:
+        return resolved
+    raise ValueError(
+        "Unsupported counting mode "
+        f"'{counting_mode}'. Choose from: {', '.join(VALID_COUNTING_MODES)}."
+    )
+
+
+def validate_counting_mode_support(
+    *,
+    normalized_provider: str,
+    counting_mode: Optional[str] = None,
+) -> None:
+    resolved_provider = normalize_provider(normalized_provider)
+    resolved_mode = normalize_counting_mode(counting_mode)
+    if resolved_mode == "direct_count" and resolved_provider != "openrouter":
+        raise ValueError(
+            "Counting mode 'direct_count' is currently supported only for provider "
+            f"'openrouter', not '{resolved_provider}'."
+        )
+
+
+def counting_mode_supports_spatial_output(counting_mode: Optional[str] = None) -> bool:
+    return normalize_counting_mode(counting_mode) == "detect_then_count"
 
 
 def normalize_reasoning_effort(reasoning_effort: Optional[str] = None) -> str:
@@ -487,6 +528,7 @@ def run_inference_on_image(
     image_path: Union[Path, str],
     classes: Sequence[str],
     model_name: str,
+    counting_mode: Optional[str] = DEFAULT_COUNTING_MODE,
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     client: Optional[OpenAI] = None,
     sam3_runtime: Optional[Sam3Runtime] = None,
@@ -494,24 +536,55 @@ def run_inference_on_image(
     conf_threshold: Optional[float] = None,
 ) -> Dict[str, Any]:
     normalized_provider = normalize_provider(provider)
+    normalized_counting_mode = normalize_counting_mode(counting_mode)
+    validate_counting_mode_support(
+        normalized_provider=normalized_provider,
+        counting_mode=normalized_counting_mode,
+    )
     if normalized_provider == "openrouter":
-        return run_openrouter_inference_on_image(
+        if normalized_counting_mode == "direct_count":
+            return run_openrouter_direct_count_inference_on_image(
+                pil_image=pil_image,
+                classes=classes,
+                model_name=model_name,
+                reasoning_effort=normalize_reasoning_effort(reasoning_effort),
+                client=client,
+            )
+        detection_inference = run_openrouter_inference_on_image(
             pil_image=pil_image,
             classes=classes,
             model_name=model_name,
             reasoning_effort=normalize_reasoning_effort(reasoning_effort),
             client=client,
         )
+        return {
+            **detection_inference,
+            "pred_counts": pred_counts_from_detection_json(
+                detection_inference["detections"],
+                conf_threshold=conf_threshold,
+            ),
+            "inference_mode": normalized_counting_mode,
+            "supports_spatial_output": True,
+        }
 
     if normalized_provider == "sam3":
         if sam3_runtime is None:
             raise RuntimeError("SAM3 inference requested without an initialized SAM3 runtime.")
-        return run_sam3_inference_on_image(
+        sam3_inference = run_sam3_inference_on_image(
             image_path=image_path,
             classes=classes,
             sam3_runtime=sam3_runtime,
             conf_threshold=conf_threshold,
         )
+        return {
+            **sam3_inference,
+            "pred_counts": pred_counts_from_detection_json(
+                sam3_inference["detections"],
+                conf_threshold=conf_threshold,
+            ),
+            "inference_mode": normalized_counting_mode,
+            "supports_spatial_output": True,
+        }
 
     if normalized_provider != "yoloe":
         raise RuntimeError(f"Unsupported inference provider for counting: {normalized_provider}")
@@ -519,21 +592,51 @@ def run_inference_on_image(
     if yoloe_runtime is None:
         raise RuntimeError("YOLOE inference requested without an initialized YOLOE runtime.")
 
-    return run_yoloe_inference_on_image(
+    yoloe_inference = run_yoloe_inference_on_image(
         image_path=image_path,
         classes=classes,
         yoloe_runtime=yoloe_runtime,
         conf_threshold=conf_threshold,
     )
+    return {
+        **yoloe_inference,
+        "pred_counts": pred_counts_from_detection_json(
+            yoloe_inference["detections"],
+            conf_threshold=conf_threshold,
+        ),
+        "inference_mode": normalized_counting_mode,
+        "supports_spatial_output": True,
+    }
 
 
-def build_empty_detection_inference(image_size_wh: Tuple[int, int]) -> Dict[str, Any]:
+def build_empty_inference(
+    image_size_wh: Tuple[int, int],
+    *,
+    counting_mode: Optional[str] = DEFAULT_COUNTING_MODE,
+    classes: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    normalized_counting_mode = normalize_counting_mode(counting_mode)
+    if normalized_counting_mode == "direct_count":
+        pred_counts = {str(class_name): 0 for class_name in (classes or [])}
+        response_json = {"counts": pred_counts}
+        return {
+            "response_text": json.dumps(response_json, ensure_ascii=False),
+            "response_json": response_json,
+            "pred_counts": pred_counts,
+            "input_image_size_wh": image_size_wh,
+            "inference_mode": normalized_counting_mode,
+            "supports_spatial_output": False,
+        }
+
     response_json = {"detections": []}
     return {
         "response_text": json.dumps(response_json, ensure_ascii=False),
         "response_json": response_json,
         "detections": [],
+        "pred_counts": {},
         "input_image_size_wh": image_size_wh,
+        "inference_mode": normalized_counting_mode,
+        "supports_spatial_output": True,
     }
 
 
@@ -624,6 +727,37 @@ def build_detection_response_format(classes: Sequence[str]) -> Dict[str, Any]:
     }
 
 
+def build_direct_count_response_format(classes: Sequence[str]) -> Dict[str, Any]:
+    normalized_classes = [str(class_name) for class_name in classes]
+    class_properties = {
+        class_name: {
+            "type": "integer",
+            "minimum": 0,
+        }
+        for class_name in normalized_classes
+    }
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "object_class_counts",
+            "strict": True,
+            "schema": {
+                "type": "object",
+                "properties": {
+                    "counts": {
+                        "type": "object",
+                        "properties": class_properties,
+                        "required": normalized_classes,
+                        "additionalProperties": False,
+                    }
+                },
+                "required": ["counts"],
+                "additionalProperties": False,
+            },
+        },
+    }
+
+
 def build_detection_prompt(classes: Sequence[str]) -> str:
     class_list = ", ".join(classes)
     return (
@@ -635,6 +769,21 @@ def build_detection_prompt(classes: Sequence[str]) -> str:
         "- Bounding boxes must be normalized to 0-1000.\n"
         "- If no objects are visible, return an empty detections list.\n\n"
         f"Valid object classes: {class_list}\n"
+    )
+
+
+def build_direct_count_prompt(classes: Sequence[str]) -> str:
+    allowed_classes_json = json.dumps(list(classes), ensure_ascii=False)
+    return (
+        "You are assisting in counting building construction products. Carefully examine the image "
+        "and estimate how many visible instances of each allowed object class appear.\n\n"
+        "Requirements:\n"
+        "- Return JSON only.\n"
+        "- Use only the allowed class names exactly as given.\n"
+        "- Return integer counts.\n"
+        "- Use 0 when a class is not visible.\n"
+        "- Do not return boxes, coordinates, or prose.\n\n"
+        f"Allowed object classes: {allowed_classes_json}\n"
     )
 
 
@@ -681,6 +830,58 @@ def parse_structured_detection_response(response_text: str) -> Dict[str, Any]:
     return data
 
 
+def parse_direct_count_response(
+    response_text: str,
+    *,
+    classes: Sequence[str],
+) -> Dict[str, Any]:
+    data = json.loads(extract_json_text(response_text))
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"Expected a JSON object response, got {type(data).__name__}."
+        )
+
+    counts_payload = data.get("counts")
+    if not isinstance(counts_payload, Mapping):
+        raise ValueError("Structured output is missing a 'counts' object.")
+
+    normalized_classes = [str(class_name) for class_name in classes]
+    allowed_labels = set(normalized_classes)
+    normalized_counts = {class_name: 0 for class_name in normalized_classes}
+
+    for raw_label, raw_value in counts_payload.items():
+        label = str(raw_label)
+        if label not in allowed_labels:
+            raise ValueError(f"Count label is not in the allowed class set: {label}")
+        if isinstance(raw_value, bool):
+            raise ValueError(f"Count value must be an integer for label: {label}")
+        try:
+            numeric_value = float(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Count value must be numeric for label: {label}") from exc
+        if not math.isfinite(numeric_value) or numeric_value < 0.0:
+            raise ValueError(f"Count value must be finite and non-negative for label: {label}")
+        if not numeric_value.is_integer():
+            raise ValueError(f"Count value must be an integer for label: {label}")
+        normalized_counts[label] = int(numeric_value)
+
+    return {"counts": normalized_counts}
+
+
+def response_content_to_text(content: Any) -> str:
+    if isinstance(content, list):
+        joined_parts: List[str] = []
+        for part in content:
+            if isinstance(part, Mapping):
+                joined_parts.append(str(part.get("text", "")))
+            else:
+                joined_parts.append(str(part))
+        content = "".join(joined_parts)
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("The OpenRouter response did not contain a JSON text payload.")
+    return content
+
+
 def run_openrouter_inference_on_image(
     pil_image: Image.Image,
     classes: Sequence[str],
@@ -717,19 +918,7 @@ def run_openrouter_inference_on_image(
         },
     )
 
-    content = response.choices[0].message.content
-    if isinstance(content, list):
-        joined_parts: List[str] = []
-        for part in content:
-            if isinstance(part, dict):
-                joined_parts.append(str(part.get("text", "")))
-            else:
-                joined_parts.append(str(part))
-        content = "".join(joined_parts)
-
-    if not isinstance(content, str) or not content.strip():
-        raise ValueError("The OpenRouter response did not contain a JSON text payload.")
-
+    content = response_content_to_text(response.choices[0].message.content)
     response_json = parse_structured_detection_response(content)
     return {
         "response_text": content,
@@ -737,6 +926,54 @@ def run_openrouter_inference_on_image(
         "detections": response_json["detections"],
         "model_config": model_config,
         "input_image_size_wh": resized_image.size,
+    }
+
+
+def run_openrouter_direct_count_inference_on_image(
+    pil_image: Image.Image,
+    classes: Sequence[str],
+    model_name: str,
+    reasoning_effort: str = DEFAULT_REASONING_EFFORT,
+    client: Optional[OpenAI] = None,
+) -> Dict[str, Any]:
+    model_config = infer_model_config(model_name)
+    resized_image = pil_image
+    prompt = build_direct_count_prompt(classes)
+    response_format = build_direct_count_response_format(classes)
+    image_data_url = pil_to_data_url(resized_image)
+    openrouter_client = client or create_openrouter_client()
+    normalized_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
+
+    response = openrouter_client.chat.completions.create(
+        model=model_config.openrouter_model,
+        temperature=model_config.temperature,
+        messages=[
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": image_data_url}},
+                ],
+            }
+        ],
+        response_format=response_format,
+        extra_body={
+            "reasoning": {
+                "effort": normalized_reasoning_effort,
+            }
+        },
+    )
+
+    content = response_content_to_text(response.choices[0].message.content)
+    response_json = parse_direct_count_response(content, classes=classes)
+    return {
+        "response_text": content,
+        "response_json": response_json,
+        "pred_counts": dict(response_json["counts"]),
+        "model_config": model_config,
+        "input_image_size_wh": resized_image.size,
+        "inference_mode": "direct_count",
+        "supports_spatial_output": False,
     }
 
 
@@ -885,6 +1122,7 @@ def build_wandb_config(
     model_name: str,
     wandb_project: str,
     provider: str,
+    counting_mode: str,
     classes_mode: str,
     conf_threshold: Optional[float],
     output_root: Union[Path, str],
@@ -898,6 +1136,7 @@ def build_wandb_config(
         "command_mode": command_mode,
         "wandb_project": wandb_project,
         "provider": normalize_provider(provider),
+        "counting_mode": normalize_counting_mode(counting_mode),
         "model_name": model_name,
         "coco_json": str(dataset.coco_json_path),
         "dataset_root": str(dataset.dataset_root),
@@ -909,6 +1148,7 @@ def build_wandb_config(
         "num_annotations_in_coco": dataset.num_annotations,
         "num_classes_in_coco": len(dataset.all_classes),
         "reasoning_effort_used": reasoning_effort_used,
+        "supports_spatial_output": counting_mode_supports_spatial_output(counting_mode),
     }
     if max_images is not None:
         config["max_images"] = max_images
@@ -926,6 +1166,7 @@ def create_wandb_run(
     model_name: str,
     wandb_project: str,
     provider: str,
+    counting_mode: str,
     classes_mode: str,
     conf_threshold: Optional[float],
     output_root: Union[Path, str],
@@ -939,7 +1180,12 @@ def create_wandb_run(
     wandb.login(key=require_wandb_api_key(), relogin=True)
     entity = os.environ.get("WANDB_ENTITY", "").strip() or None
     group = os.environ.get("WANDB_RUN_GROUP", "").strip() or None
-    tags = [normalize_provider(provider), normalize_classes_mode(classes_mode), command_mode]
+    tags = [
+        normalize_provider(provider),
+        normalize_classes_mode(classes_mode),
+        normalize_counting_mode(counting_mode),
+        command_mode,
+    ]
     return wandb.init(
         project=wandb_project,
         entity=entity,
@@ -954,6 +1200,7 @@ def create_wandb_run(
             model_name=model_name,
             wandb_project=wandb_project,
             provider=provider,
+            counting_mode=counting_mode,
             classes_mode=classes_mode,
             conf_threshold=conf_threshold,
             output_root=output_root,
@@ -973,6 +1220,7 @@ def build_per_image_table() -> wandb.Table:
         "run_name",
         "model_name",
         "provider",
+        "counting_mode",
         "raw_image",
         "prediction_viz",
         "mae",
@@ -1227,6 +1475,7 @@ def eval_one_image(
     run_name: Optional[str] = None,
     save: bool = True,
     conf_threshold: Optional[float] = None,
+    counting_mode: Optional[str] = DEFAULT_COUNTING_MODE,
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     provider: str = "openrouter",
     client: Optional[OpenAI] = None,
@@ -1250,6 +1499,11 @@ def eval_one_image(
     )
     run_dir = make_run_dir(output_root=output_root, run_name=run_name or model_name.replace("/", "__"))
     normalized_provider = normalize_provider(provider)
+    normalized_counting_mode = normalize_counting_mode(counting_mode)
+    validate_counting_mode_support(
+        normalized_provider=normalized_provider,
+        counting_mode=normalized_counting_mode,
+    )
     requested_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     effective_reasoning_effort = resolve_effective_reasoning_effort(
         normalized_provider,
@@ -1267,8 +1521,10 @@ def eval_one_image(
             "model_name": model_name,
             "wandb_project": wandb_project,
             "provider": normalized_provider,
+            "counting_mode": normalized_counting_mode,
             "conf_threshold": conf_threshold,
             "reasoning_effort_used": effective_reasoning_effort,
+            "supports_spatial_output": counting_mode_supports_spatial_output(normalized_counting_mode),
             "sam3_checkpoint": str(Path(sam3_checkpoint).expanduser().resolve())
             if sam3_checkpoint is not None
             else None,
@@ -1280,6 +1536,7 @@ def eval_one_image(
         model_name=model_name,
         wandb_project=wandb_project,
         provider=normalized_provider,
+        counting_mode=normalized_counting_mode,
         classes_mode=normalized_classes_mode,
         conf_threshold=conf_threshold,
         output_root=output_root,
@@ -1292,6 +1549,8 @@ def eval_one_image(
         wandb_run,
         {
             "reasoning_effort_used": effective_reasoning_effort,
+            "counting_mode": normalized_counting_mode,
+            "supports_spatial_output": counting_mode_supports_spatial_output(normalized_counting_mode),
         },
     )
 
@@ -1304,6 +1563,7 @@ def eval_one_image(
                 image_path=image_path,
                 classes=classes_for_prompt,
                 model_name=model_name,
+                counting_mode=normalized_counting_mode,
                 reasoning_effort=requested_reasoning_effort,
                 client=client,
                 sam3_runtime=sam3_runtime,
@@ -1311,12 +1571,20 @@ def eval_one_image(
                 conf_threshold=conf_threshold,
             )
         else:
-            inference = build_empty_detection_inference(pil_image.size)
-        pred_counts = pred_counts_from_detection_json(
-            inference["detections"],
-            conf_threshold=conf_threshold,
-        )
+            inference = build_empty_inference(
+                pil_image.size,
+                counting_mode=normalized_counting_mode,
+                classes=classes_for_prompt,
+            )
+        pred_counts = dict(inference["pred_counts"])
+        supports_spatial_output = bool(inference.get("supports_spatial_output"))
+        inference_mode = str(inference.get("inference_mode", normalized_counting_mode))
         dataframe, summary = evaluate_counts(gt_counts, pred_counts, classes=classes_for_eval)
+        summary = {
+            **summary,
+            "counting_mode": inference_mode,
+            "supports_spatial_output": supports_spatial_output,
+        }
 
         result = {
             "image": image_record,
@@ -1328,10 +1596,12 @@ def eval_one_image(
             "response_json": inference["response_json"],
             "model_name": model_name,
             "provider": normalized_provider,
+            "counting_mode": inference_mode,
             "input_wh": inference["input_image_size_wh"],
             "classes_mode": normalized_classes_mode,
             "classes_for_prompt": classes_for_prompt,
             "reasoning_effort_used": effective_reasoning_effort,
+            "supports_spatial_output": supports_spatial_output,
             "df": dataframe,
             "run_dir": str(run_dir),
         }
@@ -1362,18 +1632,19 @@ def eval_one_image(
             },
         )
 
-        viz_name = f"{resolved_image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
-        viz_path = run_dir / "visualizations" / viz_name
-        try:
-            result["viz_path"] = render_and_save_viz(
-                pil_image=pil_image,
-                detections_json=inference["detections"],
-                out_path=viz_path,
-                classes=classes_for_prompt,
-                conf_threshold=conf_threshold,
-            )
-        except Exception as exc:
-            result["viz_error"] = repr(exc)
+        if supports_spatial_output and inference.get("detections") is not None:
+            viz_name = f"{resolved_image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
+            viz_path = run_dir / "visualizations" / viz_name
+            try:
+                result["viz_path"] = render_and_save_viz(
+                    pil_image=pil_image,
+                    detections_json=inference["detections"],
+                    out_path=viz_path,
+                    classes=classes_for_prompt,
+                    conf_threshold=conf_threshold,
+                )
+            except Exception as exc:
+                result["viz_error"] = repr(exc)
 
         log_wandb_metrics(wandb_run, summary, prefix="single")
         update_wandb_summary(wandb_run, {"status": "ok"})
@@ -1428,6 +1699,7 @@ def eval_all_images(
     max_images: Optional[int] = None,
     save: bool = True,
     conf_threshold: Optional[float] = None,
+    counting_mode: Optional[str] = DEFAULT_COUNTING_MODE,
     reasoning_effort: Optional[str] = DEFAULT_REASONING_EFFORT,
     provider: str = "openrouter",
     client: Optional[OpenAI] = None,
@@ -1443,6 +1715,11 @@ def eval_all_images(
     summary_path = run_dir / "summary.json"
     normalized_classes_mode = normalize_classes_mode(classes_mode)
     normalized_provider = normalize_provider(provider)
+    normalized_counting_mode = normalize_counting_mode(counting_mode)
+    validate_counting_mode_support(
+        normalized_provider=normalized_provider,
+        counting_mode=normalized_counting_mode,
+    )
     requested_reasoning_effort = normalize_reasoning_effort(reasoning_effort)
     effective_reasoning_effort = resolve_effective_reasoning_effort(
         normalized_provider,
@@ -1466,10 +1743,12 @@ def eval_all_images(
             "model_name": model_name,
             "wandb_project": wandb_project,
             "provider": normalized_provider,
+            "counting_mode": normalized_counting_mode,
             "num_images_in_coco": dataset.num_images,
             "conf_threshold": conf_threshold,
             "reasoning_effort_requested": requested_reasoning_effort,
             "reasoning_effort_used": effective_reasoning_effort,
+            "supports_spatial_output": counting_mode_supports_spatial_output(normalized_counting_mode),
             "sam3_checkpoint": str(Path(sam3_checkpoint).expanduser().resolve())
             if sam3_checkpoint is not None
             else None,
@@ -1481,6 +1760,7 @@ def eval_all_images(
         model_name=model_name,
         wandb_project=wandb_project,
         provider=normalized_provider,
+        counting_mode=normalized_counting_mode,
         classes_mode=normalized_classes_mode,
         conf_threshold=conf_threshold,
         output_root=output_root,
@@ -1493,6 +1773,8 @@ def eval_all_images(
         wandb_run,
         {
             "reasoning_effort_used": effective_reasoning_effort,
+            "counting_mode": normalized_counting_mode,
+            "supports_spatial_output": counting_mode_supports_spatial_output(normalized_counting_mode),
         },
     )
 
@@ -1514,6 +1796,7 @@ def eval_all_images(
                 row = {
                     "image_id": image_id,
                     "file_name": image_record.get("file_name"),
+                    "counting_mode": normalized_counting_mode,
                     "status": "missing_file",
                     "error": str(exc),
                 }
@@ -1538,6 +1821,7 @@ def eval_all_images(
                         image_path=image_path,
                         classes=classes_for_prompt,
                         model_name=model_name,
+                        counting_mode=normalized_counting_mode,
                         reasoning_effort=requested_reasoning_effort,
                         client=client,
                         sam3_runtime=sam3_runtime,
@@ -1545,19 +1829,27 @@ def eval_all_images(
                         conf_threshold=conf_threshold,
                     )
                 else:
-                    inference = build_empty_detection_inference(pil_image.size)
-                pred_counts = pred_counts_from_detection_json(
-                    inference["detections"],
-                    conf_threshold=conf_threshold,
-                )
+                    inference = build_empty_inference(
+                        pil_image.size,
+                        counting_mode=normalized_counting_mode,
+                        classes=classes_for_prompt,
+                    )
+                pred_counts = dict(inference["pred_counts"])
+                supports_spatial_output = bool(inference.get("supports_spatial_output"))
+                inference_mode = str(inference.get("inference_mode", normalized_counting_mode))
                 dataframe, summary = evaluate_counts(gt_counts, pred_counts, classes=classes_for_eval)
+                summary = {
+                    **summary,
+                    "counting_mode": inference_mode,
+                    "supports_spatial_output": supports_spatial_output,
+                }
 
                 for _, row in dataframe.iterrows():
                     per_class_abs_error[str(row["class"])] += int(row["abs_error"])
 
                 viz_path_str = None
                 viz_error = None
-                if save:
+                if save and supports_spatial_output and inference.get("detections") is not None:
                     viz_name = f"{image_id}_{safe_stem(str(image_record.get('file_name', 'image')))}.png"
                     viz_path = run_dir / "visualizations" / viz_name
                     try:
@@ -1591,6 +1883,7 @@ def eval_all_images(
                     wandb_run.name,
                     model_name,
                     normalized_provider,
+                    inference_mode,
                     raw_img_wb,
                     pred_viz_wb,
                     summary["mae"],
@@ -1620,8 +1913,10 @@ def eval_all_images(
                             "response_json": inference["response_json"],
                             "model_name": model_name,
                             "provider": normalized_provider,
+                            "counting_mode": inference_mode,
                             "input_wh": inference["input_image_size_wh"],
                             "reasoning_effort_used": effective_reasoning_effort,
+                            "supports_spatial_output": supports_spatial_output,
                             "viz_path": viz_path_str,
                             "viz_error": viz_error,
                         },
@@ -1654,6 +1949,7 @@ def eval_all_images(
                 error_row = {
                     "image_id": image_id,
                     "file_name": image_record.get("file_name"),
+                    "counting_mode": normalized_counting_mode,
                     "status": "error",
                     "error": repr(exc),
                 }
@@ -1711,6 +2007,7 @@ def eval_all_images(
             "run_dir": str(run_dir),
             "classes_mode": normalized_classes_mode,
             "provider": normalized_provider,
+            "counting_mode": normalized_counting_mode,
             "model_name": model_name,
             "max_images": max_images,
         }

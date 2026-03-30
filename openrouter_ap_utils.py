@@ -21,6 +21,7 @@ from tqdm import tqdm
 
 from openrouter_counting_utils import (
     CocoDataset,
+    DEFAULT_COUNTING_MODE,
     DEFAULT_REASONING_EFFORT,
     append_jsonl,
     create_openrouter_client,
@@ -1365,6 +1366,7 @@ def create_ap_wandb_run(
         model_name=model_name,
         wandb_project=wandb_project,
         provider=provider,
+        counting_mode=DEFAULT_COUNTING_MODE,
         classes_mode=classes_mode,
         conf_threshold=conf_threshold,
         output_root=output_root,
