@@ -1,0 +1,16 @@
+{
+  "visualization_issues": [
+    {
+      "code": "invalid_visualization_mask",
+      "message": "Decoded mask shape [6, 10] does not match image shape [12, 20].",
+      "prediction_index": 0,
+      "category_id": 2
+    }
+  ],
+  "rendered_image": {
+    "size": [20, 12],
+    "outside_pixel": [255, 255, 255],
+    "bbox_outline_pixel": [230, 57, 70],
+    "bbox_interior_pixel": [255, 255, 255]
+  }
+}

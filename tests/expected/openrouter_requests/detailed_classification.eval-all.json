@@ -1,0 +1,44 @@
+[
+  {
+    "model": "openai/gpt-4o",
+    "temperature": 0.1,
+    "reasoning_effort": "low",
+    "prompts": [
+      "Classify the image using only the allowed labels.\n\nRequirements:\n- Return between 1 and 2 predictions.\n- Each prediction label must exactly match one allowed label string.\n- Sort predictions from most likely to least likely.\n- Each score must be a confidence value between 0 and 1.\n- Do not include prose outside the JSON response.\n\nAllowed labels: [\"window\", \"facade panel\", \"roof tile\"]\n"
+    ],
+    "images": [
+      {
+        "kind": "embedded_image",
+        "media_type": "image/png",
+        "mode": "RGB",
+        "size": [20, 12],
+        "pixel_sha256": "ae41378b04d36035b8fb29eeac236da8a3af2fadc93fa0aa09a036cded4182e8"
+      }
+    ],
+    "response_format_type": "json_schema",
+    "response_schema_name": "image_classification_predictions",
+    "response_schema_sha256": "95ea6fc274897f2e8e4ded6dfffdb5f86dcbb90aab9fbacc9172d7401e350c3f",
+    "request_sha256": "42f55bbbd066a8628a0909d772fbf5e81ef1f29a5861d0436b984af083730869"
+  },
+  {
+    "model": "openai/gpt-4o",
+    "temperature": 0.1,
+    "reasoning_effort": "low",
+    "prompts": [
+      "Classify the image using only the allowed labels.\n\nRequirements:\n- Return between 1 and 2 predictions.\n- Each prediction label must exactly match one allowed label string.\n- Sort predictions from most likely to least likely.\n- Each score must be a confidence value between 0 and 1.\n- Do not include prose outside the JSON response.\n\nAllowed labels: [\"window\", \"facade panel\", \"roof tile\"]\n"
+    ],
+    "images": [
+      {
+        "kind": "embedded_image",
+        "media_type": "image/png",
+        "mode": "RGB",
+        "size": [20, 12],
+        "pixel_sha256": "7335b4ff4478c3f488a5bb44d70d621b391b2f57257d94d44a039754e5c0e6aa"
+      }
+    ],
+    "response_format_type": "json_schema",
+    "response_schema_name": "image_classification_predictions",
+    "response_schema_sha256": "95ea6fc274897f2e8e4ded6dfffdb5f86dcbb90aab9fbacc9172d7401e350c3f",
+    "request_sha256": "09b48b12577413c6bc5cfc66b4d0c1dff132bd6bf0264627e9ee3a40804c8a7c"
+  }
+]

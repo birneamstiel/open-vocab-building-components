@@ -1,0 +1,23 @@
+[
+  {
+    "model": "openai/gpt-4o",
+    "temperature": 0.1,
+    "reasoning_effort": "low",
+    "prompts": [
+      "You are assisting in counting building construction products. Carefully examine this image and detect all visible object instances, including small, distant, or partially visible ones.\n\nRequirements:\n- Use only the valid object classes listed below.\n- Bounding boxes must be as tight as possible.\n- Bounding boxes must be normalized to 0-1000.\n- If no objects are visible, return an empty detections list.\n\nValid object classes: window\n"
+    ],
+    "images": [
+      {
+        "kind": "embedded_image",
+        "media_type": "image/png",
+        "mode": "RGB",
+        "size": [20, 12],
+        "pixel_sha256": "ae41378b04d36035b8fb29eeac236da8a3af2fadc93fa0aa09a036cded4182e8"
+      }
+    ],
+    "response_format_type": "json_schema",
+    "response_schema_name": "object_detections",
+    "response_schema_sha256": "b4513b3d5cb586bb33ff99d1bfb8ec14272d5a0016ca319429589b9d890fbdcb",
+    "request_sha256": "2ce6cc53d6572debac0fb706725defd484126ed8e970cd93272d6adb86498dda"
+  }
+]

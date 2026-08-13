@@ -1,0 +1,23 @@
+{
+  "parsed_prediction": {
+    "image_id": 7,
+    "category_id": 4,
+    "score": 0.9,
+    "bbox": [5.0, 3.0, 10.0, 6.0],
+    "segmentation_size": [12, 20]
+  },
+  "parse_issues": [],
+  "decoded_mask": {
+    "shape": [12, 20],
+    "foreground_pixels": 60,
+    "center_is_foreground": true,
+    "corner_is_foreground": false
+  },
+  "visualization_issues": [],
+  "rendered_image": {
+    "size": [20, 12],
+    "outside_pixel": [255, 255, 255],
+    "bbox_outline_pixel": [230, 57, 70],
+    "mask_interior_pixel": [246, 185, 190]
+  }
+}

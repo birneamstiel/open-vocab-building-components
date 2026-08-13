@@ -1,0 +1,23 @@
+[
+  {
+    "model": "openai/gpt-4o",
+    "temperature": 0.1,
+    "reasoning_effort": "low",
+    "prompts": [
+      "Carefully examine this image and detect every visible object instance.\n\nReturn detections only for the valid object classes listed below.\nBounding boxes must be tight and normalized to the 0-1000 range.\nIf there are no objects, return an empty detections list.\nFor every detection, also return one or more polygon segmentations.\nEach polygon must be normalized to the 0-1000 range, tightly follow the visible object, and contain at least 3 points represented as [x1, y1, x2, y2, ...].\n\nValid object classes: window, facade panel, roof tile\n"
+    ],
+    "images": [
+      {
+        "kind": "embedded_image",
+        "media_type": "image/png",
+        "mode": "RGB",
+        "size": [20, 12],
+        "pixel_sha256": "ae41378b04d36035b8fb29eeac236da8a3af2fadc93fa0aa09a036cded4182e8"
+      }
+    ],
+    "response_format_type": "json_schema",
+    "response_schema_name": "coco_ap_detections",
+    "response_schema_sha256": "5fcfc9d5d9a70636165645b2829b13941ee451e297132b6694dad1206c556252",
+    "request_sha256": "b3aa0043010ddbb2bc9c43367ef7aac287c8da134e26cec84f33e6f4ebced7c3"
+  }
+]

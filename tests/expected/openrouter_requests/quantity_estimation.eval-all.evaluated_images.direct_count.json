@@ -1,0 +1,44 @@
+[
+  {
+    "model": "openai/gpt-4o",
+    "temperature": 0.1,
+    "reasoning_effort": "low",
+    "prompts": [
+      "You are assisting in counting building construction products. Carefully examine the image and estimate how many visible instances of each allowed object class appear.\n\nRequirements:\n- Return JSON only.\n- Use only the allowed class names exactly as given.\n- Return integer counts.\n- Use 0 when a class is not visible.\n- Do not return boxes, coordinates, or prose.\n\nAllowed object classes: [\"window\", \"facade panel\"]\n"
+    ],
+    "images": [
+      {
+        "kind": "embedded_image",
+        "media_type": "image/png",
+        "mode": "RGB",
+        "size": [20, 12],
+        "pixel_sha256": "ae41378b04d36035b8fb29eeac236da8a3af2fadc93fa0aa09a036cded4182e8"
+      }
+    ],
+    "response_format_type": "json_schema",
+    "response_schema_name": "object_class_counts",
+    "response_schema_sha256": "8a7dcda37c8dd5be0049e7fcbb57ad2778c84ef0b8aa236a09004d705f554448",
+    "request_sha256": "f7cfd7ec1ea7761139a1bd66d7beabc91e54050548f9821f637295ee7b345884"
+  },
+  {
+    "model": "openai/gpt-4o",
+    "temperature": 0.1,
+    "reasoning_effort": "low",
+    "prompts": [
+      "You are assisting in counting building construction products. Carefully examine the image and estimate how many visible instances of each allowed object class appear.\n\nRequirements:\n- Return JSON only.\n- Use only the allowed class names exactly as given.\n- Return integer counts.\n- Use 0 when a class is not visible.\n- Do not return boxes, coordinates, or prose.\n\nAllowed object classes: [\"window\", \"facade panel\"]\n"
+    ],
+    "images": [
+      {
+        "kind": "embedded_image",
+        "media_type": "image/png",
+        "mode": "RGB",
+        "size": [20, 12],
+        "pixel_sha256": "7335b4ff4478c3f488a5bb44d70d621b391b2f57257d94d44a039754e5c0e6aa"
+      }
+    ],
+    "response_format_type": "json_schema",
+    "response_schema_name": "object_class_counts",
+    "response_schema_sha256": "8a7dcda37c8dd5be0049e7fcbb57ad2778c84ef0b8aa236a09004d705f554448",
+    "request_sha256": "c7800edf953fe77348ac3a04d3ff034daf8f05d18daccb98935f70af3d15f78f"
+  }
+]

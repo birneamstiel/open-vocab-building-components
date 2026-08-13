@@ -1,0 +1,23 @@
+[
+  {
+    "model": "openai/gpt-4o",
+    "temperature": 0.1,
+    "reasoning_effort": "low",
+    "prompts": [
+      "Carefully examine this image and detect every visible object instance.\n\nReturn detections only for the valid object classes listed below.\nBounding boxes must be tight and normalized to the 0-1000 range.\nIf there are no objects, return an empty detections list.\n\nValid object classes: window\n"
+    ],
+    "images": [
+      {
+        "kind": "embedded_image",
+        "media_type": "image/png",
+        "mode": "RGB",
+        "size": [20, 12],
+        "pixel_sha256": "ae41378b04d36035b8fb29eeac236da8a3af2fadc93fa0aa09a036cded4182e8"
+      }
+    ],
+    "response_format_type": "json_schema",
+    "response_schema_name": "coco_ap_detections",
+    "response_schema_sha256": "b010ea1efd866a98af43fb706046f530ded6180877294f5e1f362c2a532b1f3b",
+    "request_sha256": "4f273d582b1a050e5d1f301d5be9d7dbddc2ace9a81953d6f612e78fac6be3bd"
+  }
+]

@@ -72,9 +72,10 @@ HF_TOKEN=...
 
 ### Example usage
 ```
-uv run python openrouter_counting.py eval-one \
+uv run python openrouter_counting.py \
   --env-file .env.local \
   --wandb-project long-tail-open-vocabulary-counting \
+  eval-one \
   --coco-json "evaluation_dataset/UC3/labelme-test/dataset_coco/annotations.json" \
   --model google/gemini-2.5-pro \
   --output-root runs \
@@ -82,18 +83,20 @@ uv run python openrouter_counting.py eval-one \
 ```
 
 ```
-uv run python openrouter_counting.py eval-all \
+uv run python openrouter_counting.py \
   --env-file .env.local \
   --wandb-project long-tail-open-vocabulary-counting \
+  eval-all \
   --coco-json "evaluation_dataset/UC3/labelme-test/dataset_coco/annotations.json" \
   --model qwen/qwen2.5-vl-72b-instruct \
   --output-root runs
 ```
 
 ```
-uv run python openrouter_ap.py eval-one \
+uv run python openrouter_ap.py \
   --env-file .env.local \
   --wandb-project long-tail-open-vocabulary-ap \
+  eval-one \
   --provider gemini \
   --coco-json "evaluation_dataset/UC3/labelme-test/dataset_coco/annotations.json" \
   --model gemini-2.5-pro \
@@ -112,9 +115,10 @@ Dataset runs log:
 `--provider openrouter` requires both `OPENROUTER_API_KEY` in the `.env` file and an explicit `--model`.
 
 ```
-uv run python zero_shot_classification.py eval-one \
+uv run python zero_shot_classification.py \
   --env-file .env.local \
   --wandb-project long-tail-open-vocabulary-classification \
+  eval-one \
   --provider siglip2 \
   --classes-json "evaluation_dataset/UC4/uc4_classes.json" \
   --images-json "evaluation_dataset/UC4/uc4_images.json" \
@@ -124,9 +128,10 @@ uv run python zero_shot_classification.py eval-one \
 ```
 
 ```
-uv run python zero_shot_classification.py eval-all \
+uv run python zero_shot_classification.py \
   --env-file .env.local \
   --wandb-project long-tail-open-vocabulary-classification \
+  eval-all \
   --provider siglip2 \
   --classes-json "evaluation_dataset/UC4/uc4_classes.json" \
   --images-json "evaluation_dataset/UC4/uc4_images.json" \
@@ -137,9 +142,10 @@ uv run python zero_shot_classification.py eval-all \
 ```
 
 ```
-uv run python zero_shot_classification.py eval-one \
+uv run python zero_shot_classification.py \
   --env-file .env.local \
   --wandb-project long-tail-open-vocabulary-classification \
+  eval-one \
   --provider openrouter \
   --classes-json "evaluation_dataset/UC4/uc4_classes.json" \
   --images-json "evaluation_dataset/UC4/uc4_images.json" \
