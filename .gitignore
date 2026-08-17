@@ -29,9 +29,11 @@ runs/
 .DS_Store
 .idea/
 .vscode/
+*.code-workspace
 
 
 sam3_output
+sam3/
 
 # models used by yoloe provider
 mobileclip_blt.ts
