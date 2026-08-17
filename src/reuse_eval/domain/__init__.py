@@ -1,0 +1,61 @@
+"""Provider-neutral contracts for evaluation tasks."""
+
+from .capabilities import (
+    Capability,
+    ClassificationProvider,
+    DetectionProvider,
+    DirectCountProvider,
+    ImageInput,
+    ProviderCapabilities,
+)
+from .errors import (
+    ProviderConfigurationError,
+    ProviderError,
+    ProviderResponseError,
+    ReuseEvalError,
+    UnknownProviderError,
+    UnsupportedCapabilityError,
+)
+from .predictions import (
+    BoundingBoxXYXY,
+    ClassificationPrediction,
+    ClassificationResult,
+    CountPrediction,
+    CountResult,
+    DetectionPrediction,
+    DetectionResult,
+    ImageSizeHW,
+    ImageSizeWH,
+    InferenceIssue,
+    InferenceMetadata,
+    RleCounts,
+    SegmentationMask,
+)
+
+__all__ = [
+    "BoundingBoxXYXY",
+    "Capability",
+    "ClassificationPrediction",
+    "ClassificationProvider",
+    "ClassificationResult",
+    "CountPrediction",
+    "CountResult",
+    "DetectionPrediction",
+    "DetectionProvider",
+    "DetectionResult",
+    "DirectCountProvider",
+    "ImageInput",
+    "ImageSizeHW",
+    "ImageSizeWH",
+    "InferenceIssue",
+    "InferenceMetadata",
+    "ProviderCapabilities",
+    "ProviderConfigurationError",
+    "ProviderError",
+    "ProviderResponseError",
+    "ReuseEvalError",
+    "RleCounts",
+    "SegmentationMask",
+    "UnknownProviderError",
+    "UnsupportedCapabilityError",
+]

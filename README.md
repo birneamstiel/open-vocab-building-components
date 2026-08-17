@@ -1,161 +1,223 @@
-## Background
+# Open-vocabulary evaluation for building reuse audits
 
-This repository contains several scripts for evaluating and benchmarking multi modal LLMs (and other open vocabulary capable vision models) on real-world use cases from <reuse-focused> on-site building audits. The use cases,  such as reusable building component identification in overview images, are mapped to traditional computer vision tasks (e.g. object detection, instance segmentation or image classification).
+This repository benchmarks multimodal LLMs and other open-vocabulary vision
+models on real-world use cases from on-site building audits. Reuse-oriented
+activities are mapped to conventional computer-vision tasks so different model
+families can be evaluated through shared datasets, metrics, and outputs.
 
-Structured by the different use cases, this repository contains 
-* the structure for creating benchmark datasets from image data
-* evaluation scripts utilizing different backends (e.g. openrouter for LLM-inference, native model setups for SAM3 and YOLOE) to run predictions on a dataset
-* utility scripts for calculating metrics corresponding to the specific computer vision task and reporting for retrieving comparable results
+The implementation is organized by task and inference provider:
 
-[here maybe Figure 1]
-### Supported Use Cases
-Following the framing in the paper [ecaade2026_130_draft-10.pdf](ecaade2026_130_draft-10.pdf), the repository currently covers four reuse-oriented PDA use cases. These map audit tasks to standard computer-vision formulations so that different open-vocabulary model families can be evaluated in a shared setup.
+- task CLIs select datasets and evaluation settings;
+- providers contain only backend-specific inference logic;
+- evaluation packages compute provider-independent metrics and visualizations;
+- local artifacts are always written, with optional Weights & Biases reporting.
 
-| Use case | PDA stage | Purpose in the audit workflow | CV formulation in this repo | Main metrics used in the paper | Current script |
-| --- | --- | --- | --- | --- | --- |
-| Scene-level identification | Stage 1: preliminary assessment | Screen overview images against a predefined list of relevant building components to support first-pass inventory creation. | Open-vocabulary detection with image-level class recovery analysis. | `ILR`, `AP50BOX`, `ZHCR` | `openrouter_ap.py` |
-| Quantity estimation | Stage 1: preliminary assessment | Estimate counts of repeated and standardized elements such as panels, tiles, or stacked dismantled products. | Instance counting from detected objects or direct per-class count prediction. | `MAE`, `NAE` | `openrouter_counting.py` |
-| Detailed classification | Stage 2: detailed testing | Match close-up component images against product names or inventory categories to refine entries. | Zero-shot image classification. | `Acc@5` | `zero_shot_classification.py` |
-| Sub-component segmentation | Stage 2: detailed testing | Localize meaningful sub-parts such as frame, glazing, fittings, or comparable internal component structure. | Promptable instance segmentation. | `AP50SEG` | `openrouter_ap.py --iou-type segm` |
+See [architecture](docs/architecture.md), [dataset formats](docs/datasets.md),
+and [output contracts](docs/outputs.md) for details.
 
-For more details read the [eCAADe paper](ecaade2026_130_draft-10.pdf).
+## Supported use cases
 
-### Supported Models and Backends
-The table below lists the model and backend combinations that are explicitly wired and tested. Other vision-capable OpenRouter models may also work when passed via `--model`, but might need some adjustments in parsing the detection and segmentation results.
+The paper frames four reuse-oriented PDA use cases. Detection is the umbrella
+term used in this repository for instance predictions represented by bounding
+boxes, masks, or both.
 
-| Model name | Version / size / checkpoint | Model family | Provider/backend | Scene-level identification | Quantity estimation | Detailed classification | Sub-component segmentation | Notes |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Gemini | `google/gemini-2.5-pro` | multimodal large language model | `openrouter` | yes | yes: `detect_then_count`, `direct_count` | yes | partial | Use native Gemini for segmentation-heavy AP runs because the OpenRouter Gemini path can return unreliable mask payloads. |
-| Gemini | `gemini-2.5-pro` | multimodal large language model | `gemini` | yes | no | no | yes | Native Gemini is currently exposed only through `openrouter_ap.py`. |
-| GPT-4o | `openai/gpt-4o` | multimodal large language model | `openrouter` | yes | yes: `detect_then_count`, `direct_count` | yes | no documented support | Explicit example model for OpenRouter-based runs. |
-| Qwen2.5-VL | `qwen/qwen2.5-vl-72b-instruct` | multimodal large language model | `openrouter` | yes | yes: `detect_then_count`, `direct_count` | yes | no documented support | Explicit alias/example model for OpenRouter-based runs. |
-| Qwen3-VL | `qwen/qwen3-vl-plus` | multimodal large language model | `openrouter` | yes | yes: `detect_then_count`, `direct_count` | yes | no documented support | Exposed through the `qwen3` alias in the counting utilities. |
-| SigLIP2 | `google/siglip2-so400m-patch14-384` | vision-language encoder | `transformers` | no | no | yes | no | Default local zero-shot classification backend. |
-| SAM3 | `sam3-local` run label | promptable segmentation foundation model | `sam3` | yes | yes: `detect_then_count` | no | yes | Actual weights are selected with `--sam3-checkpoint`. |
-| YOLOE | `11s`, `11m`, `11l` | open-vocabulary real-time detector-segmentor | `Ultralytics` | yes | yes: `detect_then_count` | no | yes | `11l` is the default; aliases: `s`/`small`, `m`/`medium`, `l`/`large`. |
+| Use case | PDA stage | CV formulation | Main metrics | Command |
+| --- | --- | --- | --- | --- |
+| Scene-level identification | Stage 1: preliminary assessment | Open-vocabulary bbox detection with image-level class recovery | `ILR`, `AP50BOX`, `ZHCR` | `reuse-eval-detection --iou-type bbox` |
+| Quantity estimation | Stage 1: preliminary assessment | Detection-derived or direct per-class counting | `MAE`, `NAE` | `reuse-eval-counting` |
+| Detailed classification | Stage 2: detailed testing | Zero-shot image classification | `Acc@5` | `reuse-eval-classification` |
+| Sub-component segmentation | Stage 2: detailed testing | Promptable instance segmentation | `AP50SEG` | `reuse-eval-detection --iou-type segm` |
 
-Notes:
-- `Scene-level identification` is evaluated through `openrouter_ap.py`, which reports image-level recall alongside COCO-style localization metrics.
-- `Quantity estimation` is evaluated through `openrouter_counting.py`.
-- `Detailed classification` is evaluated through `zero_shot_classification.py`.
-- `Sub-component segmentation` refers to segmentation-capable runs in `openrouter_ap.py --iou-type segm`.
+The eCAADe paper referenced by the original experiments is not stored in this
+repository. Keep a local copy outside the project or replace this note with a
+stable publication link when one is available.
 
-## Create an evaluation dataset
+## Supported providers
 
-## How to evaluate
+| Provider | Models/backends | Boxes | Masks | Detect-then-count | Direct count | Classification |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| OpenRouter | Gemini, GPT-4o, Qwen, and compatible vision models | yes | model-dependent | yes | yes | yes |
+| Gemini | Native Google GenAI models | yes | yes | not exposed | no | no |
+| SAM3 | Local promptable segmentation model | yes | yes | yes | no | no |
+| YOLOE | Ultralytics YOLOE `11s`, `11m`, `11l` | yes | yes | yes | no | no |
+| SigLIP2 | `google/siglip2-so400m-patch14-384` by default | no | no | no | no | yes |
 
+OpenRouter mask support depends on the selected model. Native Gemini is the
+recommended Gemini path for segmentation-heavy runs because OpenRouter may omit
+or alter mask payloads.
 
-### Setup
-```
+## Setup
+
+Create and synchronize the `uv` environment:
+
+```bash
 uv venv
 source .venv/bin/activate
 uv sync
 ```
 
-### Reporting
-The scripts support either plain reporting by exporting csv files per run or via the wandb platform.
+Install only the backend stacks you use:
 
-### Environment
-Create a `.env` file with:
+```bash
+uv sync --extra openrouter
+uv sync --extra gemini
+uv sync --extra siglip2
+uv sync --extra yoloe
+uv sync --extra sam3
+uv sync --extra wandb
 ```
-WANDB_API_KEY=...
-WANDB_ENTITY=...
+
+Extras can be combined, for example `uv sync --extra openrouter --extra wandb`,
+or installed together with `uv sync --all-extras`. The base install contains
+the datasets, metrics, local artifact writers, and visualization runtime.
+
+SAM3 is pinned to upstream commit
+`96914d2425f90a64f45ca977c2b5165418099543`. This revision uses complete
+package discovery, so a normal wheel contains the `model`, `train`, `eval`,
+and `agent` modules used by the adapter. The extra also constrains Setuptools to
+a release that still provides the upstream runtime's deprecated
+`pkg_resources` import. The older top-level `sam3/` checkout is left untouched
+for local experimentation; it is not imported or packaged as first-party
+`reuse_eval` source. If that checkout is installed editable, it overrides the
+pinned wheel and is the user's responsibility to keep aligned.
+
+The provider registry uses lazy imports, so importing or running one backend
+does not initialize all other model stacks.
+
+## Environment
+
+Copy `.env.example` to a local ignored file such as `.env.local` and fill only
+the credentials needed for the selected integrations:
+
+```dotenv
 OPENROUTER_API_KEY=...
 GEMINI_API_KEY=...
 GOOGLE_API_KEY=...
 HF_TOKEN=...
+HUGGINGFACE_HUB_TOKEN=...
+WANDB_API_KEY=...
+WANDB_ENTITY=...
 ```
 
-`WANDB_API_KEY` is required for both providers. `OPENROUTER_API_KEY` is required when `--provider openrouter`.
-`GEMINI_API_KEY` or `GOOGLE_API_KEY` is required when `--provider gemini`.
-`HF_TOKEN` or `HUGGINGFACE_HUB_TOKEN` is optional for Hugging Face downloads, but can be useful for authenticated SigLIP2 access or rate limits.
+- OpenRouter requires `OPENROUTER_API_KEY`.
+- Native Gemini accepts `GEMINI_API_KEY` or `GOOGLE_API_KEY`.
+- Hugging Face credentials are optional for public SigLIP2 downloads but may
+  help with authentication or rate limits.
+- W&B credentials are required only when `--wandb-project` is supplied.
+- When `--env-file` is explicitly supplied, required provider and W&B
+  credentials must come from that file; ambient credentials do not fill gaps.
+- For SigLIP2, `--cache-dir` overrides Hugging Face cache environment settings
+  for the process and is passed to model/configuration/processor loading.
 
-### Example usage
+## Command structure
+
+Each task supports `eval-one` and `eval-all`. Global environment/reporting
+options precede the subcommand, as in:
+
+```text
+reuse-eval-<task> [--env-file ...] [--wandb-project ...] eval-one|eval-all [task options]
 ```
-uv run python openrouter_counting.py \
+
+Use `--help` on a command and subcommand for the complete interface:
+
+```bash
+reuse-eval-detection --help
+reuse-eval-counting --help
+reuse-eval-classification --help
+```
+
+The historical root scripts remain compatibility entry points during the
+migration:
+
+- `python openrouter_ap.py` → detection;
+- `python openrouter_counting.py` → counting;
+- `python zero_shot_classification.py` → classification.
+
+## Examples
+
+Set portable paths for your local datasets:
+
+```bash
+export REUSE_COCO_JSON="/path/to/dataset_coco/annotations.json"
+export REUSE_CLASSES_JSON="/path/to/classification/classes.json"
+export REUSE_IMAGES_JSON="/path/to/classification/images.json"
+```
+
+### Quantity estimation
+
+Run OpenRouter direct counting on a dataset:
+
+```bash
+uv run reuse-eval-counting \
   --env-file .env.local \
-  --wandb-project long-tail-open-vocabulary-counting \
-  eval-one \
-  --coco-json "evaluation_dataset/UC3/labelme-test/dataset_coco/annotations.json" \
-  --model google/gemini-2.5-pro \
-  --output-root runs \
-  --image-name "JPEGImages/ec4390ce-spind.jpg"
-```
-
-```
-uv run python openrouter_counting.py \
-  --env-file .env.local \
-  --wandb-project long-tail-open-vocabulary-counting \
+  --wandb-project reuse-counting \
   eval-all \
-  --coco-json "evaluation_dataset/UC3/labelme-test/dataset_coco/annotations.json" \
+  --provider openrouter \
+  --coco-json "$REUSE_COCO_JSON" \
   --model qwen/qwen2.5-vl-72b-instruct \
+  --counting-mode direct_count \
   --output-root runs
 ```
 
-```
-uv run python openrouter_ap.py \
+For a local-only run, omit `--wandb-project`.
+
+### Bounding-box detection
+
+```bash
+uv run reuse-eval-detection \
   --env-file .env.local \
-  --wandb-project long-tail-open-vocabulary-ap \
+  eval-all \
+  --provider openrouter \
+  --coco-json "$REUSE_COCO_JSON" \
+  --model openai/gpt-4o \
+  --iou-type bbox \
+  --output-root runs
+```
+
+### Instance segmentation
+
+```bash
+uv run reuse-eval-detection \
+  --env-file .env.local \
   eval-one \
   --provider gemini \
-  --coco-json "evaluation_dataset/UC3/labelme-test/dataset_coco/annotations.json" \
+  --coco-json "$REUSE_COCO_JSON" \
   --model gemini-2.5-pro \
-  --output-root runs \
   --iou-type segm \
-  --image-name "JPEGImages/ec4390ce-spind.jpg"
+  --image-name "images/example.jpg" \
+  --output-root runs
 ```
 
-Dataset runs log:
-- final aggregate dataset metrics
-- per-image summary and per-class error tables
-- core local output files as W&B artifacts
+Pass `--predictions-json /path/to/coco-results.json` to evaluate stored COCO
+predictions without live inference.
 
 ### Zero-shot classification
-`--provider siglip2` uses the local Hugging Face pipeline and falls back to `google/siglip2-so400m-patch14-384` when `--model` is omitted.
-`--provider openrouter` requires both `OPENROUTER_API_KEY` in the `.env` file and an explicit `--model`.
 
-```
-uv run python zero_shot_classification.py \
+```bash
+uv run reuse-eval-classification \
   --env-file .env.local \
-  --wandb-project long-tail-open-vocabulary-classification \
-  eval-one \
-  --provider siglip2 \
-  --classes-json "evaluation_dataset/UC4/uc4_classes.json" \
-  --images-json "evaluation_dataset/UC4/uc4_images.json" \
-  --model google/siglip2-so400m-patch14-384 \
-  --output-root runs \
-  --image-name "8df2f85f-eddb-4a6a-9393-1ca58a5747b3.jpg"
-```
-
-```
-uv run python zero_shot_classification.py \
-  --env-file .env.local \
-  --wandb-project long-tail-open-vocabulary-classification \
   eval-all \
   --provider siglip2 \
-  --classes-json "evaluation_dataset/UC4/uc4_classes.json" \
-  --images-json "evaluation_dataset/UC4/uc4_images.json" \
+  --classes-json "$REUSE_CLASSES_JSON" \
+  --images-json "$REUSE_IMAGES_JSON" \
   --model google/siglip2-so400m-patch14-384 \
-  --output-root runs \
   --top-k 5 \
-  --max-images 10
+  --output-root runs
 ```
 
+## Tests
+
+The default suite uses generated fixtures and test doubles; it does not call
+external APIs, download models, or create real W&B runs:
+
+```bash
+uv run pytest
 ```
-uv run python zero_shot_classification.py \
-  --env-file .env.local \
-  --wandb-project long-tail-open-vocabulary-classification \
-  eval-one \
-  --provider openrouter \
-  --classes-json "evaluation_dataset/UC4/uc4_classes.json" \
-  --images-json "evaluation_dataset/UC4/uc4_images.json" \
-  --model openai/gpt-4o \
-  --reasoning-effort low \
-  --output-root runs \
-  --top-k 5 \
-  --image-name "8df2f85f-eddb-4a6a-9393-1ca58a5747b3.jpg"
-```
+
+Reviewed request/output contracts live under `tests/expected/`. Optional real
+provider smoke tests should use explicit `api`, `model`, or `slow` markers and
+remain excluded from the default suite.
 
 ## Citation
 
-## 
+Citation metadata will be added when the accompanying paper is published.

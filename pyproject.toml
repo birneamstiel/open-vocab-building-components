@@ -1,22 +1,74 @@
 [project]
 name = "evaluation-scripts"
 version = "0.1.0"
-description = "Add your description here"
+description = "Task-oriented evaluation of open-vocabulary vision models for building reuse audits"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "google-genai>=1.68.0",
-    "openai>=1.40.0",
+    "numpy>=1.26.0",
     "pandas>=2.0.0",
     "pillow>=10.0.0",
     "pycocotools>=2.0.0",
-    "requests>=2.32.0",
     "supervision>=0.24.0",
+]
+
+[project.optional-dependencies]
+openrouter = [
+    "openai>=1.40.0",
+]
+gemini = [
+    "google-genai>=1.68.0",
+]
+siglip2 = [
     "torch==2.7.0",
-    "torchaudio>=2.7.0",
-    "transformers>=4.52.0",
     "torchvision>=0.22.0",
-    "tqdm>=4.66.0",
+    "transformers>=4.52.0",
+]
+yoloe = [
+    "torch==2.7.0",
+    "torchvision>=0.22.0",
+    "ultralytics>=8.3.0",
+]
+sam3 = [
+    "decord2>=3.0.0",
+    "sam3 @ git+https://github.com/facebookresearch/sam3.git@96914d2425f90a64f45ca977c2b5165418099543",
+    "setuptools>=61,<81",
+    "torch==2.7.0",
+    "torchvision>=0.22.0",
+]
+wandb = [
+    "wandb>=0.19.0",
+]
+all = [
+    "decord2>=3.0.0",
+    "google-genai>=1.68.0",
+    "openai>=1.40.0",
+    "sam3 @ git+https://github.com/facebookresearch/sam3.git@96914d2425f90a64f45ca977c2b5165418099543",
+    "setuptools>=61,<81",
+    "torch==2.7.0",
+    "torchvision>=0.22.0",
+    "transformers>=4.52.0",
     "ultralytics>=8.3.0",
     "wandb>=0.19.0",
 ]
+
+[project.scripts]
+reuse-eval-detection = "reuse_eval.cli.detection:main"
+reuse-eval-counting = "reuse_eval.cli.counting:main"
+reuse-eval-classification = "reuse_eval.cli.classification:main"
+
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.9.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

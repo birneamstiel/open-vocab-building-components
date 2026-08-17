@@ -9,9 +9,17 @@ uv run pytest
 The hardcoded expected behavior lives only under `tests/expected/`:
 
 - `tests/expected/openrouter_requests/` contains the stored OpenRouter request
-  contracts produced by real CLI execution against the recording mock client.
+  contracts produced by the task CLIs against the recording mock client.
 - `tests/expected/ap_visualization/` contains semantic results extracted from
   bounding-box conversion, mask decoding, and the rendered visualization.
+
+The focused tests under `tests/unit/` cover domain contracts, dataset loading,
+provider adapters and registry behavior, task evaluators, reporting, and lazy
+import boundaries. `tests/test_cli_integration.py` verifies package entry points,
+offline detection, unsupported capabilities, and the root compatibility shims.
+`tests/test_cli_output_contracts.py` locks the legacy-compatible W&B metric and
+table names together with the important local JSON/JSONL artifact fields for
+all three task CLIs, using in-memory reporters and inference capabilities.
 
 OpenRouter image data URLs are intentionally not stored verbatim. The tests replace
 each base64 payload with its media type, decoded dimensions, color mode, and SHA-256

@@ -5,10 +5,11 @@ import copy
 import hashlib
 import io
 import json
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Iterable
+from typing import Any
 
 import pytest
 from PIL import Image, ImageDraw
@@ -42,31 +43,6 @@ class RecordingOpenRouterClient:
             raise AssertionError("OpenRouter received more requests than the test configured.") from exc
         message = SimpleNamespace(content=json.dumps(payload))
         return SimpleNamespace(choices=[SimpleNamespace(message=message)])
-
-
-class StubWandbTable:
-    def __init__(self) -> None:
-        self.rows: list[tuple[Any, ...]] = []
-
-    def add_data(self, *values: Any) -> None:
-        self.rows.append(values)
-
-
-class StubWandbRun:
-    def __init__(self) -> None:
-        self.name = "pytest-run"
-        self.summary: dict[str, Any] = {}
-        self.logged: list[tuple[dict[str, Any], Any]] = []
-        self.finished = False
-
-    def log(self, payload: dict[str, Any], step: Any = None) -> None:
-        self.logged.append((payload, step))
-
-    def log_artifact(self, _artifact: Any) -> None:
-        return None
-
-    def finish(self) -> None:
-        self.finished = True
 
 
 @pytest.fixture
@@ -172,66 +148,15 @@ def openrouter_client_factory():
 
 @pytest.fixture
 def stub_external_reporting(monkeypatch: pytest.MonkeyPatch) -> None:
-    import openrouter_ap_utils
-    import openrouter_counting_utils
-    import zero_shot_classification
+    """Keep CLI contract tests local without importing the W&B SDK."""
+
+    from reuse_eval.cli import common
+    from reuse_eval.reporting import WandbReporter
 
     monkeypatch.setattr(
-        openrouter_counting_utils,
-        "create_wandb_run",
-        lambda **_kwargs: StubWandbRun(),
-    )
-    monkeypatch.setattr(
-        openrouter_counting_utils,
-        "build_per_image_table",
-        lambda: StubWandbTable(),
-    )
-    monkeypatch.setattr(
-        openrouter_counting_utils,
-        "dataframe_to_wandb_table",
-        lambda _dataframe: StubWandbTable(),
-    )
-    monkeypatch.setattr(
-        openrouter_counting_utils,
-        "log_wandb_output_artifact",
-        lambda *_args, **_kwargs: None,
-    )
-    monkeypatch.setattr(
-        openrouter_counting_utils.wandb,
-        "Image",
-        lambda *_args, **_kwargs: object(),
-    )
-
-    monkeypatch.setattr(
-        openrouter_ap_utils,
-        "create_ap_wandb_run",
-        lambda **_kwargs: StubWandbRun(),
-    )
-    monkeypatch.setattr(
-        openrouter_ap_utils,
-        "build_ap_wandb_tables",
-        lambda *_args, **_kwargs: {},
-    )
-    monkeypatch.setattr(
-        openrouter_ap_utils,
-        "log_wandb_output_artifact",
-        lambda *_args, **_kwargs: None,
-    )
-
-    monkeypatch.setattr(
-        zero_shot_classification,
-        "create_classification_wandb_run",
-        lambda **_kwargs: StubWandbRun(),
-    )
-    monkeypatch.setattr(
-        zero_shot_classification,
-        "dataframe_to_wandb_table",
-        lambda _dataframe: StubWandbTable(),
-    )
-    monkeypatch.setattr(
-        zero_shot_classification,
-        "log_wandb_output_artifact",
-        lambda *_args, **_kwargs: None,
+        common,
+        "create_reporter",
+        lambda **_kwargs: WandbReporter.disabled(),
     )
 
 

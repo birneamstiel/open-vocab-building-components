@@ -2,14 +2,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import openrouter_ap
-import openrouter_counting
-import openrouter_counting_utils
 import pytest
-import zero_shot_classification
 
+from reuse_eval.cli import classification as classification_cli
+from reuse_eval.cli import counting as counting_cli
+from reuse_eval.cli import detection as detection_cli
+from reuse_eval.providers.openrouter import classification as openrouter_classification
+from reuse_eval.providers.openrouter import counting as openrouter_counting
+from reuse_eval.providers.openrouter import detection as openrouter_detection
 from tests.conftest import assert_matches_expected_json, normalize_openrouter_request
-
 
 MODEL = "openai/gpt-4o"
 
@@ -94,7 +95,11 @@ def test_quantity_estimation_eval_one_calls_openrouter_with_present_classes(
             ]
         }
     )
-    monkeypatch.setattr(openrouter_counting_utils, "create_openrouter_client", lambda: client)
+    monkeypatch.setattr(
+        openrouter_detection,
+        "create_openrouter_client",
+        lambda **_kwargs: client,
+    )
     args = counting_args(evaluation_files, tmp_path / "runs", "eval-one") + [
         "--classes-mode",
         "present_only",
@@ -104,7 +109,7 @@ def test_quantity_estimation_eval_one_calls_openrouter_with_present_classes(
         f"images/{evaluation_files.first_image_name}",
     ]
 
-    assert openrouter_counting.main(args) == 0
+    assert counting_cli.main(args) == 0
     assert len(client.requests) == 1
     assert_matches_expected_json(
         normalized_requests(client),
@@ -121,7 +126,11 @@ def test_quantity_estimation_eval_all_uses_evaluated_image_class_union(
 ) -> None:
     response = {"counts": {"window": 1, "facade panel": 0}}
     client = openrouter_client_factory(response, response)
-    monkeypatch.setattr(openrouter_counting_utils, "create_openrouter_client", lambda: client)
+    monkeypatch.setattr(
+        openrouter_counting,
+        "create_openrouter_client",
+        lambda **_kwargs: client,
+    )
     args = counting_args(evaluation_files, tmp_path / "runs", "eval-all") + [
         "--classes-mode",
         "evaluated_images",
@@ -131,7 +140,7 @@ def test_quantity_estimation_eval_all_uses_evaluated_image_class_union(
         "2",
     ]
 
-    assert openrouter_counting.main(args) == 0
+    assert counting_cli.main(args) == 0
     assert len(client.requests) == 2
     assert_matches_expected_json(
         normalized_requests(client),
@@ -157,7 +166,11 @@ def test_scene_identification_eval_one_calls_openrouter_bbox_backend(
             ]
         }
     )
-    monkeypatch.setattr(openrouter_counting_utils, "create_openrouter_client", lambda: client)
+    monkeypatch.setattr(
+        openrouter_detection,
+        "create_openrouter_client",
+        lambda **_kwargs: client,
+    )
     args = ap_args(evaluation_files, tmp_path / "runs", "eval-one") + [
         "--classes-mode",
         "present_only",
@@ -167,7 +180,7 @@ def test_scene_identification_eval_one_calls_openrouter_bbox_backend(
         f"images/{evaluation_files.first_image_name}",
     ]
 
-    assert openrouter_ap.main(args) == 0
+    assert detection_cli.main(args) == 0
     assert len(client.requests) == 1
     assert_matches_expected_json(
         normalized_requests(client),
@@ -196,7 +209,11 @@ def test_subcomponent_segmentation_eval_all_calls_openrouter_with_all_classes(
             ]
         }
     )
-    monkeypatch.setattr(openrouter_counting_utils, "create_openrouter_client", lambda: client)
+    monkeypatch.setattr(
+        openrouter_detection,
+        "create_openrouter_client",
+        lambda **_kwargs: client,
+    )
     args = ap_args(evaluation_files, tmp_path / "runs", "eval-all") + [
         "--classes-mode",
         "all",
@@ -206,7 +223,7 @@ def test_subcomponent_segmentation_eval_all_calls_openrouter_with_all_classes(
         "1",
     ]
 
-    assert openrouter_ap.main(args) == 0
+    assert detection_cli.main(args) == 0
     assert len(client.requests) == 1
     assert_matches_expected_json(
         normalized_requests(client),
@@ -229,13 +246,17 @@ def test_detailed_classification_eval_one_calls_openrouter(
             ]
         }
     )
-    monkeypatch.setattr(zero_shot_classification, "create_openrouter_client", lambda: client)
+    monkeypatch.setattr(
+        openrouter_classification,
+        "create_openrouter_client",
+        lambda **_kwargs: client,
+    )
     args = classification_args(evaluation_files, tmp_path / "runs", "eval-one") + [
         "--image-name",
         evaluation_files.first_image_name,
     ]
 
-    assert zero_shot_classification.main(args) == 0
+    assert classification_cli.main(args) == 0
     assert len(client.requests) == 1
     assert_matches_expected_json(
         normalized_requests(client),
@@ -264,13 +285,17 @@ def test_detailed_classification_eval_all_calls_openrouter_for_selected_records(
             ]
         },
     )
-    monkeypatch.setattr(zero_shot_classification, "create_openrouter_client", lambda: client)
+    monkeypatch.setattr(
+        openrouter_classification,
+        "create_openrouter_client",
+        lambda **_kwargs: client,
+    )
     args = classification_args(evaluation_files, tmp_path / "runs", "eval-all") + [
         "--max-images",
         "2",
     ]
 
-    assert zero_shot_classification.main(args) == 0
+    assert classification_cli.main(args) == 0
     assert len(client.requests) == 2
     assert_matches_expected_json(
         normalized_requests(client),

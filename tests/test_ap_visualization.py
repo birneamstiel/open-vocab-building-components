@@ -5,12 +5,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from openrouter_ap_utils import (
+from reuse_eval.evaluation.detection import (
     decode_prediction_mask,
-    openrouter_response_to_coco_predictions,
-    render_and_save_ap_viz,
+    detection_predictions_to_coco,
+    render_and_save_detection_visualization,
     segmentation_to_coco_rle,
 )
+from reuse_eval.providers.openrouter.detection import normalize_detections
 from tests.conftest import assert_matches_expected_json
 
 
@@ -29,14 +30,21 @@ def test_normalized_bbox_and_polygon_mask_are_parsed_and_rendered(tmp_path: Path
         ]
     }
 
-    predictions, parse_issues = openrouter_response_to_coco_predictions(
-        response_json=response_json,
+    canonical_predictions, provider_issues = normalize_detections(
+        response_json,
+        image_size_wh=source_image.size,
+        candidate_labels=["window"],
+        include_masks=True,
+    )
+    predictions, conversion_issues = detection_predictions_to_coco(
+        canonical_predictions,
         image_id=7,
         image_size_wh=source_image.size,
-        cat_name_to_id={"window": 4},
+        category_name_to_id={"window": 4},
         include_segmentation=True,
     )
-    output_path, visualization_issues = render_and_save_ap_viz(
+    parse_issues = [*provider_issues, *conversion_issues]
+    output_path, visualization_issues = render_and_save_detection_visualization(
         pil_image=source_image,
         predictions=predictions,
         category_id_to_name={4: "window"},
@@ -92,7 +100,7 @@ def test_render_reports_mask_with_wrong_image_size_but_still_draws_bbox(tmp_path
         "segmentation": wrong_sized_segmentation,
     }
 
-    output_path, visualization_issues = render_and_save_ap_viz(
+    output_path, visualization_issues = render_and_save_detection_visualization(
         pil_image=source_image,
         predictions=[prediction],
         category_id_to_name={2: "facade panel"},
