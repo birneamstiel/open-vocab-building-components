@@ -18,7 +18,7 @@
     "response_format_type": "json_schema",
     "response_schema_name": "image_classification_predictions",
     "response_schema_sha256": "95ea6fc274897f2e8e4ded6dfffdb5f86dcbb90aab9fbacc9172d7401e350c3f",
-    "request_sha256": "42f55bbbd066a8628a0909d772fbf5e81ef1f29a5861d0436b984af083730869"
+    "request_sha256": "0473e52ad68d4b55611a29046065a5eadd616a1139f4d6faa1b08173c6182c1e"
   },
   {
     "model": "openai/gpt-4o",
@@ -39,6 +39,6 @@
     "response_format_type": "json_schema",
     "response_schema_name": "image_classification_predictions",
     "response_schema_sha256": "95ea6fc274897f2e8e4ded6dfffdb5f86dcbb90aab9fbacc9172d7401e350c3f",
-    "request_sha256": "09b48b12577413c6bc5cfc66b4d0c1dff132bd6bf0264627e9ee3a40804c8a7c"
+    "request_sha256": "c39878842fa533705ec2b58caba93c548444b0ecd7cd453a5d2bbbe4119a57ce"
   }
 ]

@@ -298,6 +298,9 @@ def test_stubbed_detection_provider_returns_only_canonical_predictions() -> None
         "completion_tokens": 2,
         "total_tokens": 6,
     }
+    assert client.requests[0]["extra_body"]["provider"] == {
+        "require_parameters": True
+    }
 
 
 def test_empty_detection_labels_short_circuit_without_accessing_the_client() -> None:

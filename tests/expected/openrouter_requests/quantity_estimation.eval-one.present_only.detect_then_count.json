@@ -18,6 +18,6 @@
     "response_format_type": "json_schema",
     "response_schema_name": "object_detections",
     "response_schema_sha256": "b4513b3d5cb586bb33ff99d1bfb8ec14272d5a0016ca319429589b9d890fbdcb",
-    "request_sha256": "2ce6cc53d6572debac0fb706725defd484126ed8e970cd93272d6adb86498dda"
+    "request_sha256": "47b1152e6d93d3246a9d8418c6312098c62369dfb2dca47207574ebf0898825c"
   }
 ]

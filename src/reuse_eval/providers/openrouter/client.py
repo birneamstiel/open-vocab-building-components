@@ -147,7 +147,10 @@ def create_structured_completion(
             }
         ],
         response_format=dict(response_format),
-        extra_body={"reasoning": {"effort": normalize_reasoning_effort(reasoning_effort)}},
+        extra_body={
+            "reasoning": {"effort": normalize_reasoning_effort(reasoning_effort)},
+            "provider": {"require_parameters": True},
+        },
     )
     content = response_content_to_text(response.choices[0].message.content)
     return response, content

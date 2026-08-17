@@ -18,6 +18,6 @@
     "response_format_type": "json_schema",
     "response_schema_name": "coco_ap_detections",
     "response_schema_sha256": "5fcfc9d5d9a70636165645b2829b13941ee451e297132b6694dad1206c556252",
-    "request_sha256": "b3aa0043010ddbb2bc9c43367ef7aac287c8da134e26cec84f33e6f4ebced7c3"
+    "request_sha256": "1ef05f9b8cf47dcfe2407a55c1071862dc483cfdc5de983df2720d78f7289c60"
   }
 ]
