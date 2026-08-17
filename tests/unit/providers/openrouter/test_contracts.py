@@ -211,6 +211,32 @@ def test_detection_normalization_creates_a_full_original_image_mask() -> None:
     assert isinstance(predictions[0].mask.as_coco_rle()["counts"], str)
 
 
+def test_detection_normalization_supports_qwen_point_pair_polygon_format() -> None:
+    """Qwen 3.8's ``[[x, y], ...]`` polygon format is normalized."""
+    response = {
+        "detections": [
+            {
+                "label": "window",
+                "confidence": 0.75,
+                "box_2d": {"xmin": 100, "ymin": 200, "xmax": 900, "ymax": 800},
+                "segmentation": {
+                    "polygons": [[100, 200], [900, 200], [900, 800], [100, 800]]
+                },
+            }
+        ]
+    }
+
+    predictions, issues = normalize_detections(
+        response,
+        image_size_wh=(20, 10),
+        candidate_labels=["window"],
+        include_masks=True,
+    )
+
+    assert issues == ()
+    assert predictions[0].mask is not None
+
+
 @pytest.mark.parametrize(
     "segmentation",
     [None, {"polygons": [[100, 200, 900, 200]]}],

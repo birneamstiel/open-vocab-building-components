@@ -166,11 +166,18 @@ def _box_to_absolute_xyxy(
 def _normalize_polygon_list(raw_polygons: Any) -> list[list[float]]:
     if not isinstance(raw_polygons, list):
         raise ValueError("Segmentation polygons must be a list.")
-    polygons = (
-        [raw_polygons]
-        if raw_polygons and all(isinstance(value, (int, float)) for value in raw_polygons)
-        else raw_polygons
-    )
+    if raw_polygons and all(isinstance(value, (int, float)) for value in raw_polygons):
+        polygons = [raw_polygons]
+    elif raw_polygons and all(
+        isinstance(point, list)
+        and len(point) == 2
+        and all(isinstance(value, (int, float)) for value in point)
+        for point in raw_polygons
+    ):
+        # Compatibility: Qwen emits one [x, y] pair per polygon list item.
+        polygons = [[value for point in raw_polygons for value in point]]
+    else:
+        polygons = raw_polygons
     normalized: list[list[float]] = []
     for polygon in polygons:
         if not isinstance(polygon, list):
