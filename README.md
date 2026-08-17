@@ -12,7 +12,7 @@ The implementation is organized by task and inference provider:
 - evaluation packages compute provider-independent metrics and visualizations;
 - local artifacts are always written, with optional Weights & Biases reporting.
 
-See [architecture](docs/architecture.md), [dataset formats](docs/datasets.md),
+See architecture section, [dataset formats](docs/datasets.md),
 and [output contracts](docs/outputs.md) for details.
 
 ## Supported use cases
@@ -28,19 +28,22 @@ boxes, masks, or both.
 | Detailed classification | Stage 2: detailed testing | Zero-shot image classification | `Acc@5` | `reuse-eval-classification` |
 | Sub-component segmentation | Stage 2: detailed testing | Promptable instance segmentation | `AP50SEG` | `reuse-eval-detection --iou-type segm` |
 
-The eCAADe paper referenced by the original experiments is not stored in this
-repository. Keep a local copy outside the project or replace this note with a
-stable publication link when one is available.
+For details have a look at the [eCAADe paper]() (published end of September).
 
-## Supported providers
+## Supported models and providers
 
-| Provider | Models/backends | Boxes | Masks | Detect-then-count | Direct count | Classification |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| OpenRouter | Gemini, GPT-4o, Qwen, and compatible vision models | yes | model-dependent | yes | yes | yes |
-| Gemini | Native Google GenAI models | yes | yes | not exposed | no | no |
-| SAM3 | Local promptable segmentation model | yes | yes | yes | no | no |
-| YOLOE | Ultralytics YOLOE `11s`, `11m`, `11l` | yes | yes | yes | no | no |
-| SigLIP2 | `google/siglip2-so400m-patch14-384` by default | no | no | no | no | yes |
+
+| Model name | Version / size / checkpoint | Model family | Provider/backend | Scene-level identification | Quantity estimation | Detailed classification | Sub-component segmentation | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Gemini | `google/gemini-2.5-pro` | multimodal large language model | `openrouter` | yes | yes: `detect_then_count`, `direct_count` | yes | partial | Use native Gemini for segmentation-heavy AP runs because the OpenRouter Gemini path can return unreliable mask payloads. |
+| Gemini | `gemini-2.5-pro` | multimodal large language model | `gemini` | yes | no | no | yes | Native Gemini is currently exposed only through `openrouter_ap.py`. |
+| GPT-4o | `openai/gpt-4o` | multimodal large language model | `openrouter` | yes | yes: `detect_then_count`, `direct_count` | yes | no documented support | Explicit example model for OpenRouter-based runs. |
+| Qwen2.5-VL | `qwen/qwen2.5-vl-72b-instruct` | multimodal large language model | `openrouter` | yes | yes: `detect_then_count`, `direct_count` | yes | no documented support | Explicit alias/example model for OpenRouter-based runs. |
+| Qwen3-VL | `qwen/qwen3-vl-plus` | multimodal large language model | `openrouter` | yes | yes: `detect_then_count`, `direct_count` | yes | no documented support | Exposed through the `qwen3` alias in the counting utilities. |
+| Qwen3.8-Max | `qwen/qwen3.8-max` | multimodal large language model | `openrouter` | yes | untested | untested | yes | Identification and segmentation are supported; remaining use cases are untested. |
+| SigLIP2 | `google/siglip2-so400m-patch14-384` | vision-language encoder | `transformers` | no | no | yes | no | Default local zero-shot classification backend. |
+| SAM3 | `sam3-local` run label | promptable segmentation foundation model | `sam3` | yes | yes: `detect_then_count` | no | yes | Actual weights are selected with `--sam3-checkpoint`. |
+| YOLOE | `11s`, `11m`, `11l` | open-vocabulary real-time detector-segmentor | `Ultralytics` | yes | yes: `detect_then_count` | no | yes | `11l` is the default; aliases: `s`/`small`, `m`/`medium`, `l`/`large`. |
 
 OpenRouter mask support depends on the selected model. Native Gemini is the
 recommended Gemini path for segmentation-heavy runs because OpenRouter may omit
@@ -217,6 +220,49 @@ uv run pytest
 Reviewed request/output contracts live under `tests/expected/`. Optional real
 provider smoke tests should use explicit `api`, `model`, or `slow` markers and
 remain excluded from the default suite.
+
+## Notes on Package Architecture
+
+`reuse_eval` separates benchmark tasks from inference backends. Detection is the
+umbrella term used for instance predictions with bounding boxes, masks, or both.
+
+```text
+CLI
+ ├─ dataset loader and record selection
+ ├─ provider registry → provider capability → domain predictions
+ ├─ task evaluator → metrics and optional visualization → task result
+ └─ local/W&B reporters ← task result
+```
+
+### Subpackages
+
+- `reuse_eval.cli` parses arguments, selects records and capabilities, composes
+  the workflow, and maps failures to exit codes.
+- `reuse_eval.domain` defines canonical predictions, inference metadata, errors,
+  and the detection/direct-count/classification protocols.
+- `reuse_eval.datasets` owns COCO and classification-manifest input formats.
+- `reuse_eval.providers` owns SDK/model initialization, prompts, response
+  parsing, and conversion from backend-native values to canonical predictions.
+- `reuse_eval.evaluation` owns task loops, metrics, COCO conversion, and
+  provider-independent visualization.
+- `reuse_eval.reporting` persists local artifacts and optionally mirrors run
+  results to Weights & Biases.
+
+
+### Canonical inference contracts
+
+- Detection boxes are absolute `(xmin, ymin, xmax, ymax)` coordinates in the
+  original image's pixel coordinate system.
+- Detection masks are full-original-image COCO RLE values with `(height, width)`
+  dimensions.
+- Direct counts are non-negative integers keyed by candidate class label.
+- Classification predictions use exact candidate labels, scores in `[0, 1]`,
+  and one-based ranks.
+
+Provider adapters normalize their native values before returning. Detection
+evaluation performs one provider-independent conversion from canonical boxes
+and masks into COCO result entries.
+
 
 ## Citation
 
