@@ -1,9 +1,15 @@
 # Open-vocabulary evaluation for building reuse audits
+This repository contains the accompanying code for the paper **Addressing the Long Tail of Building Component Reuse through Open-Vocabulary Vision: Image-Based Analysis of Building Components in On-Site Audits**.
 
-This repository benchmarks multimodal LLMs and other open-vocabulary vision
-models on real-world use cases from on-site building audits. Reuse-oriented
-activities are mapped to conventional computer-vision tasks so different model
-families can be evaluated through shared datasets, metrics, and outputs.
+The paper investigates how recent open-vocabulary vision models can support pre-deconstruction audits (PDAs) for building component reuse. These audits are carried out before demolition or refurbishment to document existing materials and components and assess their potential for reuse, recycling, or disposal. In current practice, this process relies heavily on manual on-site inspection, photographic documentation, and expert assessment. Building reuse makes automated image analysis particularly challenging because relevant components form a heterogeneous long tail: beyond common elements such as doors and windows, audits encounter many specific products, fixtures, fittings, and building-service components that are difficult to represent with a fixed set of classes.
+
+To explore where open-vocabulary approaches can assist this process, the paper maps four activities from reuse-oriented audits to established computer-vision tasks: scene-level identification, quantity estimation, detailed classification, and sub-component segmentation. The models are evaluated on image data derived from real-world commercial building audits, with the broader aim of assessing their potential to support more scalable digital inventories of the existing building stock.
+
+![Overview of open-vocabulary vision tasks for pre-deconstruction audits](docs/fig01.jpg)
+
+*Figure 1. Open-vocabulary vision tasks supporting the two stages of a pre-deconstruction audit (PDA), from initial component identification and quantity estimation to detailed classification and sub-component segmentation.*
+
+This repository provides the evaluation framework used for these experiments. It benchmarks multimodal LLMs and other open-vocabulary vision models across the four use cases using shared datasets, metrics, and outputs. Reuse-oriented activities are mapped to conventional computer-vision tasks such as object detection, instance segmentation or image classification so that different model families can be evaluated within a common setup.
 
 The implementation is organized by task and inference provider:
 
@@ -15,7 +21,7 @@ The implementation is organized by task and inference provider:
 See architecture section, [dataset formats](docs/datasets.md),
 and [output contracts](docs/outputs.md) for details.
 
-## Supported use cases
+## Evaluated use cases
 
 The paper frames four reuse-oriented PDA use cases. Detection is the umbrella
 term used in this repository for instance predictions represented by bounding
