@@ -7,24 +7,24 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from reuse_eval.domain import ProviderResponseError
-from reuse_eval.providers.openrouter.classification import (
+from reusevision.domain import ProviderResponseError
+from reusevision.providers.openrouter.classification import (
     OpenRouterClassificationProvider,
     parse_classification_response,
     resolve_requested_prediction_count,
 )
-from reuse_eval.providers.openrouter.client import (
+from reusevision.providers.openrouter.client import (
     extract_json_text,
     infer_model_config,
     normalize_reasoning_effort,
     response_content_to_text,
     token_usage_from_response,
 )
-from reuse_eval.providers.openrouter.counting import (
+from reusevision.providers.openrouter.counting import (
     OpenRouterCountProvider,
     parse_direct_count_response,
 )
-from reuse_eval.providers.openrouter.detection import (
+from reusevision.providers.openrouter.detection import (
     OpenRouterDetectionProvider,
     normalize_detections,
     parse_detection_response,

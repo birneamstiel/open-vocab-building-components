@@ -7,7 +7,7 @@ from types import ModuleType
 
 import pytest
 
-from reuse_eval.providers.siglip2.runtime import (
+from reusevision.providers.siglip2.runtime import (
     configure_siglip2_cache_dir,
     load_siglip2_runtime,
 )

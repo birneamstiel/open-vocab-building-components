@@ -7,11 +7,11 @@ import pycocotools.mask as mask_utils
 import pytest
 from PIL import Image
 
-from reuse_eval.providers.yoloe.detection import (
+from reusevision.providers.yoloe.detection import (
     YoloeDetectionProvider,
     normalize_yoloe_response,
 )
-from reuse_eval.providers.yoloe.runtime import (
+from reusevision.providers.yoloe.runtime import (
     DEFAULT_YOLOE_MODEL,
     YoloeRuntime,
     load_yoloe_runtime,
@@ -272,7 +272,7 @@ def test_stubbed_provider_returns_canonical_predictions_and_runtime_metadata(
         }
 
     monkeypatch.setattr(
-        "reuse_eval.providers.yoloe.detection.run_yoloe_inference", fake_inference
+        "reusevision.providers.yoloe.detection.run_yoloe_inference", fake_inference
     )
     provider = YoloeDetectionProvider(
         "small", runtime=runtime, confidence_threshold=0.25
@@ -309,7 +309,7 @@ def test_runtime_loading_is_lazy_cached_and_skipped_for_empty_candidates(
         return runtime
 
     monkeypatch.setattr(
-        "reuse_eval.providers.yoloe.detection.load_yoloe_runtime", fake_loader
+        "reusevision.providers.yoloe.detection.load_yoloe_runtime", fake_loader
     )
     provider = YoloeDetectionProvider("medium", confidence_threshold=0.2)
 
@@ -334,7 +334,7 @@ def test_runtime_loader_resolves_alias_and_constructs_only_the_selected_model(
             return model_sentinel
 
     monkeypatch.setattr(
-        "reuse_eval.providers.yoloe.runtime.import_yoloe_class", lambda: FakeYoloe
+        "reusevision.providers.yoloe.runtime.import_yoloe_class", lambda: FakeYoloe
     )
 
     runtime = load_yoloe_runtime("small", threshold=0.35)

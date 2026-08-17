@@ -7,8 +7,8 @@ from dataclasses import dataclass, field
 import pytest
 from PIL import Image
 
-from reuse_eval.datasets import ClassificationDataset, CocoDataset
-from reuse_eval.domain import (
+from reusevision.datasets import ClassificationDataset, CocoDataset
+from reusevision.domain import (
     ClassificationPrediction,
     ClassificationResult,
     CountPrediction,
@@ -17,9 +17,9 @@ from reuse_eval.domain import (
     DetectionResult,
     InferenceMetadata,
 )
-from reuse_eval.evaluation.classification import evaluate_classification_records
-from reuse_eval.evaluation.counting import evaluate_counting_records
-from reuse_eval.evaluation.detection import evaluate_detection_records
+from reusevision.evaluation.classification import evaluate_classification_records
+from reusevision.evaluation.counting import evaluate_counting_records
+from reusevision.evaluation.detection import evaluate_detection_records
 
 
 def metadata(task: str, image: Image.Image) -> InferenceMetadata:

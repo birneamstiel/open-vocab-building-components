@@ -15,16 +15,16 @@ from typing import Any
 
 from PIL import Image
 
-from reuse_eval.config import (
+from reusevision.config import (
     DEFAULT_REASONING_EFFORT,
     VALID_REASONING_EFFORTS,
     load_env_file,
 )
-from reuse_eval.evaluation.detection import (
+from reusevision.evaluation.detection import (
     render_and_save_detection_visualization,
 )
-from reuse_eval.providers import create_detection_provider
-from reuse_eval.reporting import make_run_dir, write_json
+from reusevision.providers import create_detection_provider
+from reusevision.reporting import make_run_dir, write_json
 
 DEFAULT_OPENROUTER_MODEL = "google/gemini-2.5-pro"
 DEFAULT_GEMINI_MODEL = "gemini-2.5-pro"

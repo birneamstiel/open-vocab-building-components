@@ -9,14 +9,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from reuse_eval.domain import (
+from reusevision.domain import (
     Capability,
     ProviderCapabilities,
     ProviderConfigurationError,
     UnknownProviderError,
     UnsupportedCapabilityError,
 )
-from reuse_eval.providers import registry
+from reusevision.providers import registry
 
 
 @pytest.mark.parametrize(
@@ -114,7 +114,7 @@ def test_only_the_selected_factory_is_imported(monkeypatch: pytest.MonkeyPatch) 
     )
 
     assert isinstance(provider, FakeCountProvider)
-    assert imported == ["reuse_eval.providers.openrouter.counting"]
+    assert imported == ["reusevision.providers.openrouter.counting"]
     assert constructed == [
         (
             ("example/model",),
@@ -136,19 +136,19 @@ def test_registry_queries_do_not_import_concrete_or_heavy_provider_modules() -> 
     script = """
 import json
 import sys
-from reuse_eval.providers import get_provider_spec, list_providers, supports_capability
+from reusevision.providers import get_provider_spec, list_providers, supports_capability
 
 get_provider_spec("openrouter")
 list_providers("detection")
 supports_capability("siglip2", "classification")
 
 forbidden = [
-    "reuse_eval.providers.openrouter.client",
-    "reuse_eval.providers.openrouter.detection",
-    "reuse_eval.providers.gemini.client",
-    "reuse_eval.providers.sam3.runtime",
-    "reuse_eval.providers.yoloe.runtime",
-    "reuse_eval.providers.siglip2.runtime",
+    "reusevision.providers.openrouter.client",
+    "reusevision.providers.openrouter.detection",
+    "reusevision.providers.gemini.client",
+    "reusevision.providers.sam3.runtime",
+    "reusevision.providers.yoloe.runtime",
+    "reusevision.providers.siglip2.runtime",
     "openai",
     "google.genai",
     "torch",
@@ -170,9 +170,9 @@ print(json.dumps([name for name in forbidden if name in sys.modules]))
 def test_provider_package_has_no_task_or_reporting_imports() -> None:
     providers_root = Path(registry.__file__).resolve().parent
     forbidden_prefixes = (
-        "reuse_eval.datasets",
-        "reuse_eval.evaluation",
-        "reuse_eval.reporting",
+        "reusevision.datasets",
+        "reusevision.evaluation",
+        "reusevision.reporting",
     )
     violations: list[str] = []
 

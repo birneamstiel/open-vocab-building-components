@@ -4,12 +4,12 @@ from pathlib import Path
 
 import pytest
 
-from reuse_eval.cli import classification as classification_cli
-from reuse_eval.cli import counting as counting_cli
-from reuse_eval.cli import detection as detection_cli
-from reuse_eval.providers.openrouter import classification as openrouter_classification
-from reuse_eval.providers.openrouter import counting as openrouter_counting
-from reuse_eval.providers.openrouter import detection as openrouter_detection
+from reusevision.cli import classification as classification_cli
+from reusevision.cli import counting as counting_cli
+from reusevision.cli import detection as detection_cli
+from reusevision.providers.openrouter import classification as openrouter_classification
+from reusevision.providers.openrouter import counting as openrouter_counting
+from reusevision.providers.openrouter import detection as openrouter_detection
 from tests.conftest import assert_matches_expected_json, normalize_openrouter_request
 
 MODEL = "openai/gpt-4o"

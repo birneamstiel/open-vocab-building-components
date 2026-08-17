@@ -4,8 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from reuse_eval.cli import common
-from reuse_eval.config import load_env_file, require_env_var
+from reusevision.cli import common
+from reusevision.config import load_env_file, require_env_var
 
 
 def test_explicit_env_scope_rejects_ambient_provider_credential(

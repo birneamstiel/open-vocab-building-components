@@ -10,11 +10,11 @@ import pycocotools.mask as mask_utils
 import pytest
 from PIL import Image
 
-from reuse_eval.providers.sam3.detection import (
+from reusevision.providers.sam3.detection import (
     Sam3DetectionProvider,
     normalize_sam3_response,
 )
-from reuse_eval.providers.sam3.runtime import Sam3Runtime, load_sam3_runtime
+from reusevision.providers.sam3.runtime import Sam3Runtime, load_sam3_runtime
 from tests.unit.providers.sam3.distribution_contract import (
     REQUIRED_SAM3_MODULE_PATHS,
     assert_sam3_distribution_complete,
@@ -176,7 +176,7 @@ def test_stubbed_provider_returns_canonical_predictions_and_runtime_metadata(
         }
 
     monkeypatch.setattr(
-        "reuse_eval.providers.sam3.detection.run_sam3_multiclass_inference",
+        "reusevision.providers.sam3.detection.run_sam3_multiclass_inference",
         fake_inference,
     )
     provider = Sam3DetectionProvider(
@@ -225,7 +225,7 @@ def test_runtime_loading_is_lazy_cached_and_skipped_for_empty_candidates(
         return runtime
 
     monkeypatch.setattr(
-        "reuse_eval.providers.sam3.detection.load_sam3_runtime", fake_loader
+        "reusevision.providers.sam3.detection.load_sam3_runtime", fake_loader
     )
     provider = Sam3DetectionProvider(
         checkpoint_path="checkpoint.pt", confidence_threshold=0.4, device="cpu"

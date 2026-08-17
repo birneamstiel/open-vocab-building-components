@@ -10,11 +10,11 @@ import pandas as pd
 import pytest
 from PIL import Image
 
-from reuse_eval.cli import classification as classification_cli
-from reuse_eval.cli import common
-from reuse_eval.cli import counting as counting_cli
-from reuse_eval.cli import detection as detection_cli
-from reuse_eval.domain import (
+from reusevision.cli import classification as classification_cli
+from reusevision.cli import common
+from reusevision.cli import counting as counting_cli
+from reusevision.cli import detection as detection_cli
+from reusevision.domain import (
     ClassificationPrediction,
     ClassificationResult,
     CountPrediction,
@@ -24,7 +24,7 @@ from reuse_eval.domain import (
     InferenceMetadata,
     SegmentationMask,
 )
-from reuse_eval.evaluation.detection import segmentation_to_coco_rle
+from reusevision.evaluation.detection import segmentation_to_coco_rle
 
 
 @dataclass

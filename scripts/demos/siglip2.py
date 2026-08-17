@@ -6,11 +6,11 @@ import argparse
 from collections.abc import Sequence
 from pathlib import Path
 
-from reuse_eval.config import load_env_file
-from reuse_eval.datasets import ClassificationClassCatalog
-from reuse_eval.evaluation.classification import normalize_predictions
-from reuse_eval.providers import create_classification_provider
-from reuse_eval.reporting import write_json
+from reusevision.config import load_env_file
+from reusevision.datasets import ClassificationClassCatalog
+from reusevision.evaluation.classification import normalize_predictions
+from reusevision.providers import create_classification_provider
+from reusevision.reporting import write_json
 
 DEFAULT_MODEL = "google/siglip2-so400m-patch14-384"
 

@@ -9,15 +9,15 @@ import pycocotools.mask as mask_utils
 import pytest
 from PIL import Image
 
-from reuse_eval.domain import ProviderResponseError
-from reuse_eval.providers.gemini.client import (
+from reusevision.domain import ProviderResponseError
+from reusevision.providers.gemini.client import (
     normalize_gemini_model_name,
     resolve_gemini_reasoning_effort,
     resolve_gemini_thinking_budget,
     resolve_gemini_thinking_level,
     token_usage_from_response,
 )
-from reuse_eval.providers.gemini.detection import (
+from reusevision.providers.gemini.detection import (
     GeminiDetectionProvider,
     normalize_detections,
     parse_gemini_detection_response,
@@ -223,7 +223,7 @@ def test_stubbed_provider_uses_original_coordinates_and_reports_resized_input_me
     )
     client = RecordingGeminiClient(response)
     monkeypatch.setattr(
-        "reuse_eval.providers.gemini.detection.build_gemini_generation_config",
+        "reusevision.providers.gemini.detection.build_gemini_generation_config",
         lambda **kwargs: {"stub_config": kwargs},
     )
     provider = GeminiDetectionProvider(
@@ -264,7 +264,7 @@ def test_stubbed_provider_isolates_a_malformed_native_detection(
         usage_metadata=None,
     )
     monkeypatch.setattr(
-        "reuse_eval.providers.gemini.detection.build_gemini_generation_config",
+        "reusevision.providers.gemini.detection.build_gemini_generation_config",
         lambda **_kwargs: {},
     )
     provider = GeminiDetectionProvider(
@@ -295,7 +295,7 @@ def test_client_loading_is_lazy_cached_and_skipped_for_empty_candidates(
         return sentinel
 
     monkeypatch.setattr(
-        "reuse_eval.providers.gemini.detection.create_gemini_client",
+        "reusevision.providers.gemini.detection.create_gemini_client",
         fake_create_client,
     )
     provider = GeminiDetectionProvider("gemini", api_key="secret")

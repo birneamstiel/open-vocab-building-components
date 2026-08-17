@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 from PIL import Image
 
-from reuse_eval.providers.siglip2.classification import Siglip2ClassificationProvider
-from reuse_eval.providers.siglip2.runtime import (
+from reusevision.providers.siglip2.classification import Siglip2ClassificationProvider
+from reusevision.providers.siglip2.runtime import (
     DEFAULT_SIGLIP2_MODEL,
     Siglip2Runtime,
     apply_huggingface_token_aliases,
@@ -111,7 +111,7 @@ def test_top_k_and_candidate_validation_happen_before_runtime_loading(
         raise AssertionError("runtime should not load for invalid input")
 
     monkeypatch.setattr(
-        "reuse_eval.providers.siglip2.classification.load_siglip2_runtime",
+        "reusevision.providers.siglip2.classification.load_siglip2_runtime",
         fake_loader,
     )
     provider = Siglip2ClassificationProvider(cache_dir="cache")
@@ -137,7 +137,7 @@ def test_runtime_loading_is_lazy_and_cached(monkeypatch: pytest.MonkeyPatch) -> 
         return runtime
 
     monkeypatch.setattr(
-        "reuse_eval.providers.siglip2.classification.load_siglip2_runtime",
+        "reusevision.providers.siglip2.classification.load_siglip2_runtime",
         fake_loader,
     )
     provider = Siglip2ClassificationProvider(

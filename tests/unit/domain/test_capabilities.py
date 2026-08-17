@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from reuse_eval.domain import Capability, ProviderCapabilities
+from reusevision.domain import Capability, ProviderCapabilities
 
 
 def test_provider_capabilities_are_independent_and_detect_then_count_uses_boxes() -> None:

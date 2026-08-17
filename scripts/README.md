@@ -1,6 +1,6 @@
 # Manual demos and probes
 
-These entry points reuse the installed `reuse_eval` package. They do not carry
+These entry points reuse the installed `reusevision` package. They do not carry
 independent provider request or response-parsing logic.
 
 Run a single SAM3 detection and render its canonical predictions:

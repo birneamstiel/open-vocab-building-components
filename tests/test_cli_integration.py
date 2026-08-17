@@ -8,12 +8,12 @@ import pytest
 import openrouter_ap
 import openrouter_counting
 import zero_shot_classification
-from reuse_eval.cli import classification as classification_cli
-from reuse_eval.cli import common
-from reuse_eval.cli import counting as counting_cli
-from reuse_eval.cli import detection as detection_cli
-from reuse_eval.domain import Capability, CountResult, InferenceMetadata
-from reuse_eval.reporting import WandbReporter
+from reusevision.cli import classification as classification_cli
+from reusevision.cli import common
+from reusevision.cli import counting as counting_cli
+from reusevision.cli import detection as detection_cli
+from reusevision.domain import Capability, CountResult, InferenceMetadata
+from reusevision.reporting import WandbReporter
 
 
 @pytest.mark.parametrize(
@@ -277,7 +277,7 @@ def test_detection_cli_requests_the_required_provider_capability(
 
     class EmptyDetectionCapability:
         def predict_instances(self, image, _classes, *, include_masks=False):
-            from reuse_eval.domain import DetectionResult
+            from reusevision.domain import DetectionResult
 
             return DetectionResult(
                 predictions=(),

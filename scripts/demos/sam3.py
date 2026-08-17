@@ -8,12 +8,12 @@ from pathlib import Path
 
 from PIL import Image
 
-from reuse_eval.config import load_env_file
-from reuse_eval.evaluation.detection import (
+from reusevision.config import load_env_file
+from reusevision.evaluation.detection import (
     render_and_save_detection_visualization,
 )
-from reuse_eval.providers import create_detection_provider
-from reuse_eval.reporting import safe_stem, write_json
+from reusevision.providers import create_detection_provider
+from reusevision.reporting import safe_stem, write_json
 
 
 def build_parser() -> argparse.ArgumentParser:

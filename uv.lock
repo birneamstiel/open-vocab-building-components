@@ -554,7 +554,7 @@ wheels = [
 ]
 
 [[package]]
-name = "evaluation-scripts"
+name = "reusevision"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

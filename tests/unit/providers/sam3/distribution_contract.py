@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-# These are the upstream modules imported by ``reuse_eval.providers.sam3.runtime``.
+# These are the upstream modules imported by ``reusevision.providers.sam3.runtime``.
 # Keeping the list here lets a wheel/source-distribution validation job inspect an
 # extracted artifact without importing Torch, loading a model, or consulting a
 # developer's repository checkout.

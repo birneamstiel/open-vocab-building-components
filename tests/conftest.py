@@ -150,8 +150,8 @@ def openrouter_client_factory():
 def stub_external_reporting(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep CLI contract tests local without importing the W&B SDK."""
 
-    from reuse_eval.cli import common
-    from reuse_eval.reporting import WandbReporter
+    from reusevision.cli import common
+    from reusevision.reporting import WandbReporter
 
     monkeypatch.setattr(
         common,

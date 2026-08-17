@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError
 
 import pytest
 
-from reuse_eval.domain import (
+from reusevision.domain import (
     ClassificationPrediction,
     ClassificationResult,
     CountPrediction,

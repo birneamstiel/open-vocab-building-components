@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from reuse_eval.datasets import (
+from reusevision.datasets import (
     ClassificationDataset,
     CocoDataset,
     normalize_classes_mode,

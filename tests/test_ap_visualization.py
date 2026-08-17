@@ -5,13 +5,13 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from reuse_eval.evaluation.detection import (
+from reusevision.evaluation.detection import (
     decode_prediction_mask,
     detection_predictions_to_coco,
     render_and_save_detection_visualization,
     segmentation_to_coco_rle,
 )
-from reuse_eval.providers.openrouter.detection import normalize_detections
+from reusevision.providers.openrouter.detection import normalize_detections
 from tests.conftest import assert_matches_expected_json
 
 

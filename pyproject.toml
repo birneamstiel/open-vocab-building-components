@@ -1,5 +1,5 @@
 [project]
-name = "evaluation-scripts"
+name = "reusevision"
 version = "0.1.0"
 description = "Task-oriented evaluation of open-vocabulary vision models for building reuse audits"
 readme = "README.md"
@@ -53,9 +53,9 @@ all = [
 ]
 
 [project.scripts]
-reuse-eval-detection = "reuse_eval.cli.detection:main"
-reuse-eval-counting = "reuse_eval.cli.counting:main"
-reuse-eval-classification = "reuse_eval.cli.classification:main"
+reusevision-detection = "reusevision.cli.detection:main"
+reusevision-counting = "reusevision.cli.counting:main"
+reusevision-classification = "reusevision.cli.classification:main"
 
 [build-system]
 requires = ["setuptools>=61", "wheel"]

@@ -29,10 +29,10 @@ boxes, masks, or both.
 
 | Use case | PDA stage | CV formulation | Main metrics | Command |
 | --- | --- | --- | --- | --- |
-| Scene-level identification | Stage 1: preliminary assessment | Open-vocabulary bbox detection with image-level class recovery | `ILR`, `AP50BOX`, `ZHCR` | `reuse-eval-detection --iou-type bbox` |
-| Quantity estimation | Stage 1: preliminary assessment | Detection-derived or direct per-class counting | `MAE`, `NAE` | `reuse-eval-counting` |
-| Detailed classification | Stage 2: detailed testing | Zero-shot image classification | `Acc@5` | `reuse-eval-classification` |
-| Sub-component segmentation | Stage 2: detailed testing | Promptable instance segmentation | `AP50SEG` | `reuse-eval-detection --iou-type segm` |
+| Scene-level identification | Stage 1: preliminary assessment | Open-vocabulary bbox detection with image-level class recovery | `ILR`, `AP50BOX`, `ZHCR` | `reusevision-detection --iou-type bbox` |
+| Quantity estimation | Stage 1: preliminary assessment | Detection-derived or direct per-class counting | `MAE`, `NAE` | `reusevision-counting` |
+| Detailed classification | Stage 2: detailed testing | Zero-shot image classification | `Acc@5` | `reusevision-classification` |
+| Sub-component segmentation | Stage 2: detailed testing | Promptable instance segmentation | `AP50SEG` | `reusevision-detection --iou-type segm` |
 
 For details have a look at the [eCAADe paper]() (published end of September).
 
@@ -87,7 +87,7 @@ and `agent` modules used by the adapter. The extra also constrains Setuptools to
 a release that still provides the upstream runtime's deprecated
 `pkg_resources` import. The older top-level `sam3/` checkout is left untouched
 for local experimentation; it is not imported or packaged as first-party
-`reuse_eval` source. If that checkout is installed editable, it overrides the
+`reusevision` source. If that checkout is installed editable, it overrides the
 pinned wheel and is the user's responsibility to keep aligned.
 
 The provider registry uses lazy imports, so importing or running one backend
@@ -124,15 +124,15 @@ Each task supports `eval-one` and `eval-all`. Global environment/reporting
 options precede the subcommand, as in:
 
 ```text
-reuse-eval-<task> [--env-file ...] [--wandb-project ...] eval-one|eval-all [task options]
+reusevision-<task> [--env-file ...] [--wandb-project ...] eval-one|eval-all [task options]
 ```
 
 Use `--help` on a command and subcommand for the complete interface:
 
 ```bash
-reuse-eval-detection --help
-reuse-eval-counting --help
-reuse-eval-classification --help
+reusevision-detection --help
+reusevision-counting --help
+reusevision-classification --help
 ```
 
 The historical root scripts remain compatibility entry points during the
@@ -157,7 +157,7 @@ export REUSE_IMAGES_JSON="/path/to/classification/images.json"
 Run OpenRouter direct counting on a dataset:
 
 ```bash
-uv run reuse-eval-counting \
+uv run reusevision-counting \
   --env-file .env.local \
   --wandb-project reuse-counting \
   eval-all \
@@ -173,7 +173,7 @@ For a local-only run, omit `--wandb-project`.
 ### Bounding-box detection
 
 ```bash
-uv run reuse-eval-detection \
+uv run reusevision-detection \
   --env-file .env.local \
   eval-all \
   --provider openrouter \
@@ -186,7 +186,7 @@ uv run reuse-eval-detection \
 ### Instance segmentation
 
 ```bash
-uv run reuse-eval-detection \
+uv run reusevision-detection \
   --env-file .env.local \
   eval-one \
   --provider gemini \
@@ -203,7 +203,7 @@ predictions without live inference.
 ### Zero-shot classification
 
 ```bash
-uv run reuse-eval-classification \
+uv run reusevision-classification \
   --env-file .env.local \
   eval-all \
   --provider siglip2 \
@@ -229,7 +229,7 @@ remain excluded from the default suite.
 
 ## Notes on Package Architecture
 
-`reuse_eval` separates benchmark tasks from inference backends. Detection is the
+`reusevision` separates benchmark tasks from inference backends. Detection is the
 umbrella term used for instance predictions with bounding boxes, masks, or both.
 
 ```text
@@ -242,16 +242,16 @@ CLI
 
 ### Subpackages
 
-- `reuse_eval.cli` parses arguments, selects records and capabilities, composes
+- `reusevision.cli` parses arguments, selects records and capabilities, composes
   the workflow, and maps failures to exit codes.
-- `reuse_eval.domain` defines canonical predictions, inference metadata, errors,
+- `reusevision.domain` defines canonical predictions, inference metadata, errors,
   and the detection/direct-count/classification protocols.
-- `reuse_eval.datasets` owns COCO and classification-manifest input formats.
-- `reuse_eval.providers` owns SDK/model initialization, prompts, response
+- `reusevision.datasets` owns COCO and classification-manifest input formats.
+- `reusevision.providers` owns SDK/model initialization, prompts, response
   parsing, and conversion from backend-native values to canonical predictions.
-- `reuse_eval.evaluation` owns task loops, metrics, COCO conversion, and
+- `reusevision.evaluation` owns task loops, metrics, COCO conversion, and
   provider-independent visualization.
-- `reuse_eval.reporting` persists local artifacts and optionally mirrors run
+- `reusevision.reporting` persists local artifacts and optionally mirrors run
   results to Weights & Biases.
 
 

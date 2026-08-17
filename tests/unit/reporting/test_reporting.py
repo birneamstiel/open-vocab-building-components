@@ -9,7 +9,7 @@ from typing import Any
 
 import pandas as pd
 
-from reuse_eval.reporting import (
+from reusevision.reporting import (
     RunArtifacts,
     WandbReporter,
     append_jsonl,

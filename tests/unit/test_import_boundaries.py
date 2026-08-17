@@ -20,16 +20,16 @@ HEAVY_BACKEND_ROOTS = (
 @pytest.mark.parametrize(
     "module_name",
     [
-        "reuse_eval",
-        "reuse_eval.providers",
-        "reuse_eval.cli.detection",
-        "reuse_eval.cli.counting",
-        "reuse_eval.cli.classification",
-        "reuse_eval.providers.openrouter.detection",
-        "reuse_eval.providers.gemini.detection",
-        "reuse_eval.providers.sam3.detection",
-        "reuse_eval.providers.yoloe.detection",
-        "reuse_eval.providers.siglip2.classification",
+        "reusevision",
+        "reusevision.providers",
+        "reusevision.cli.detection",
+        "reusevision.cli.counting",
+        "reusevision.cli.classification",
+        "reusevision.providers.openrouter.detection",
+        "reusevision.providers.gemini.detection",
+        "reusevision.providers.sam3.detection",
+        "reusevision.providers.yoloe.detection",
+        "reusevision.providers.siglip2.classification",
         "openrouter_ap",
         "openrouter_counting",
         "zero_shot_classification",
@@ -64,13 +64,13 @@ def test_provider_registry_import_is_adapter_lazy() -> None:
     script = """
 import json
 import sys
-import reuse_eval.providers
+import reusevision.providers
 
 loaded = sorted(
     name
     for name in sys.modules
-    if name.startswith('reuse_eval.providers.')
-    and name != 'reuse_eval.providers.registry'
+    if name.startswith('reusevision.providers.')
+    and name != 'reusevision.providers.registry'
 )
 print(json.dumps(loaded))
 """
